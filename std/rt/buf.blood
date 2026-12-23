@@ -1089,12 +1089,15 @@ priv struct PoolEnvChunk { words: [u64; 64] }
 @repr(C)
 priv struct DarwinMib3 { a: i32, b: i32, c: i32 }
 
-/// Linux `/proc/self/environ` and Darwin `KERN_PROCARGS2` readers: each member is target-gated so
-/// every platform links only the symbols it has.
+/// Linux `/proc/self/environ`, Linux cgroup control-file ([[HostCgroupRead]]), and Darwin
+/// `KERN_PROCARGS2` readers: each member is target-gated so every platform links only the symbols
+/// it has.
 @target(os: "linux", os: "macos")
 priv shareable extern service RtPoolEnvSys {
     @target(os: "linux") priv fn open_ro(path: str, flags: i32, ...mode: u32) -> i32 = "open";
+    @target(os: "linux") priv fn open_ptr(path_ptr: u64, flags: i32, ...mode: u32) -> i32 = "open"
     @target(os: "linux") priv fn read_chunk(fd: i32, mut buf: PoolEnvChunk, len: u64) -> i64 = "read";
+    @target(os: "linux") priv fn read_ptr(fd: i32, dst: u64, len: u64) -> i64 = "read"
     @target(os: "linux") priv fn close_fd(fd: i32) -> i32 = "close";
     @target(os: "macos") priv fn sysctl(mut mib: DarwinMib3, namelen: u32, oldp: u64, mut oldlenp: u64, newp: u64, newlen: u64) -> i32 = "sysctl";
 }
@@ -1151,17 +1154,26 @@ priv fn pool_env_limit_fd(fd: i32) -> u64 {
     pool_env_limit_fd_capped(fd, POOL_ENV_SCAN_MAX_BYTES)
 }
 
-/// Opens `/proc/self/environ` into `slot_a[0]`, runs `hook` inside a `JobSys.run` trap firewall,
-/// restores TLS trap state, and closes the descriptor unconditionally before re-raising any trap
-/// or restoring the prior trap code. Uses direct intrinsics and extern OS calls only (registered
-/// in `compiler.unit_name_is_step_uncounted` so no step-budget trap can fire between `open` and
-/// `close`). Returns `0` on success, `-1` when the open failed with `errno` preserved for the
-/// caller's `EINTR` retry, or `0` on non-Linux targets.
+/// Opens a Linux read-only descriptor into `slot_a[0]` — `/proc/self/environ` when `slot_a[0] == 0`,
+/// or the caller-owned NUL-terminated path at `slot_a[0]` when non-zero — runs `hook` inside a
+/// `JobSys.run` trap firewall, restores TLS trap state, closes the descriptor unconditionally, and
+/// clears `slot_a[0]` on the closed-descriptor path before re-raising any trap or restoring the
+/// prior trap code. Uses direct intrinsics and extern OS calls only (registered in
+/// `compiler.unit_name_is_step_uncounted` so no step-budget or allocation trap can fire between
+/// `open` and `close`). Returns `0` on success, `-1` when `open` failed (leaving `slot_a[0]`
+/// and `errno` intact for the caller's `EINTR` retry), or `0` off Linux.
 @cold
 @overflow(wrap)
 pub fn pool_env_run_linux(slot_a: u64, hook: (u64, u64, u64), flags: i32) -> i32 {
-    if std.os.target_os() != 0u8 { return 0i32 }
-    let fd: i32 = provide { RtPoolEnvSys } { RtPoolEnvSys.open_ro("/proc/self/environ", flags, 0u32) };
+    if !std.os.linux() { return 0 }
+    let path_ptr = rt_load_u64(slot_a, 0)
+    let fd: i32 = provide { RtPoolEnvSys } {
+        if path_ptr != 0 {
+            RtPoolEnvSys.open_ptr(path_ptr, flags, 0)
+        } else {
+            RtPoolEnvSys.open_ro("/proc/self/environ", flags, 0)
+        }
+    }
     if fd < 0i32 { return -1i32 }
     rt_store_u64(slot_a, 0u64, fd.to_u64());
     let tls: u64 = rt_tls_addr<RtTls>();
@@ -1179,6 +1191,7 @@ pub fn pool_env_run_linux(slot_a: u64, hook: (u64, u64, u64), flags: i32) -> i32
     rt_store_u64(tls, TLS_PENDING_BOX, prev_pb);
     rt_store_u64(tls, TLS_PENDING_DROP, prev_pd);
     let _ = provide { RtPoolEnvSys } { RtPoolEnvSys.close_fd(fd) };
+    rt_store_u64(slot_a, 0, 0)
     let trap: u8 = (raw_trap & 0x7Fu64).to_u8();
     if trap != 0u8 {
         rt_trap(trap, 0u64);
