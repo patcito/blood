@@ -1,0 +1,150 @@
+/// Deterministic in-memory `Host` test double (`Host.Memory`) and control
+/// handle (`MemoryCtrl`).
+namespace ui.mobile.camera
+
+priv struct MemoryCameraState {
+    priv permission: PermissionStatus,
+    priv request_reply: PermissionStatus,
+    priv scan_replies: Vec<BarcodeResult>,
+    priv next_error: Option<Error>,
+    priv scan_calls: Vec<ScanOptions>,
+}
+
+priv fn empty_memory_camera_state() -> MemoryCameraState {
+    MemoryCameraState {
+        permission: .NotDetermined,
+        request_reply: .Granted,
+        scan_replies: [],
+        next_error: .None,
+        scan_calls: [],
+    }
+}
+
+/// Control and inspection service paired with `Host.Memory`.
+pub service MemoryCtrl {
+    /// Sets the current permission status returned by `permission_status`.
+    fn set_permission(status: PermissionStatus)
+    /// Sets the permission status applied when `request_permission` is called from `.NotDetermined`.
+    fn set_request_reply(status: PermissionStatus)
+    /// Queues a decoded barcode returned by the next `scan_barcode` call (FIFO).
+    fn push_scan_result(result: BarcodeResult)
+    /// Configures a one-shot error returned by the next valid `CameraHost` call.
+    fn set_next_error(err: Option<Error>)
+    /// Returns every valid `ScanOptions` passed to `scan_barcode` in this scope.
+    fn scan_calls() -> Vec<ScanOptions>
+    /// Resets permission state, queued results, injected errors, and call logs.
+    fn reset()
+}
+
+priv fn take_next_error(mut st: MemoryCameraState) -> Option<Error> {
+    let err = st.next_error.clone()
+    st.next_error = .None
+    err
+}
+
+priv fn format_allowed(opts: ScanOptions, fmt: BarcodeFormat) -> bool {
+    for allowed in opts.formats {
+        if allowed == fmt { return true }
+    }
+    false
+}
+
+/// Pure, deterministic `Host` layer for headless `blood test` runs.
+pub layer Host.Memory: Host, MemoryCtrl {
+    let state: std.sync.Shared<std.sync.Mutex<MemoryCameraState>> =
+        std.sync.Shared.new_mutex<MemoryCameraState>(empty_memory_camera_state())
+
+    fn set_permission(status: PermissionStatus) {
+        std.sync.Shared.with_mutex<MemoryCameraState, ()>(state, |mut st: MemoryCameraState| {
+            st.permission = status
+        })
+    }
+
+    fn set_request_reply(status: PermissionStatus) {
+        std.sync.Shared.with_mutex<MemoryCameraState, ()>(state, |mut st: MemoryCameraState| {
+            st.request_reply = status
+        })
+    }
+
+    fn push_scan_result(result: BarcodeResult) {
+        std.sync.Shared.with_mutex<MemoryCameraState, ()>(state, |mut st: MemoryCameraState| {
+            st.scan_replies.push(result.clone())
+        })
+    }
+
+    fn set_next_error(err: Option<Error>) {
+        std.sync.Shared.with_mutex<MemoryCameraState, ()>(state, |mut st: MemoryCameraState| {
+            st.next_error = err.clone()
+        })
+    }
+
+    fn scan_calls() -> Vec<ScanOptions> {
+        std.sync.Shared.with_mutex<MemoryCameraState, Vec<ScanOptions>>(state, |mut st: MemoryCameraState| {
+            st.scan_calls.clone()
+        })
+    }
+
+    fn reset() {
+        std.sync.Shared.with_mutex<MemoryCameraState, ()>(state, |mut st: MemoryCameraState| {
+            st = empty_memory_camera_state()
+        })
+    }
+
+    fn permission_status() -> PermissionStatus fails { Error } {
+        let res = std.sync.Shared.with_mutex<MemoryCameraState, Result<PermissionStatus, Error>>(state, |mut st: MemoryCameraState| {
+            if take_next_error(mut st) is .Some(e) { return .Err(e) }
+            .Ok(st.permission)
+        })
+        match move res {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn request_permission() -> PermissionStatus fails { Error } {
+        let res = std.sync.Shared.with_mutex<MemoryCameraState, Result<PermissionStatus, Error>>(state, |mut st: MemoryCameraState| {
+            if take_next_error(mut st) is .Some(e) { return .Err(e) }
+            if st.permission is .NotDetermined {
+                st.permission = st.request_reply
+            }
+            .Ok(st.permission)
+        })
+        match move res {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn scan_barcode(options: ScanOptions) -> BarcodeResult fails { Error } {
+        validate_scan_options(options)?
+        let res = std.sync.Shared.with_mutex<MemoryCameraState, Result<BarcodeResult, Error>>(state, |mut st: MemoryCameraState| {
+            if take_next_error(mut st) is .Some(e) { return .Err(e) }
+            match st.permission {
+                .Restricted => return .Err(.Restricted),
+                .Denied | .NotDetermined => return .Err(.PermissionDenied),
+                .Granted => (),
+            }
+            st.scan_calls.push(options.clone())
+            if st.scan_replies.is_empty() {
+                return .Err(.Cancelled)
+            }
+            let first = st.scan_replies[0].clone()
+            let rest: Vec<BarcodeResult> = []
+            for i in 1u64..st.scan_replies.len() {
+                rest.push(st.scan_replies[i].clone())
+            }
+            st.scan_replies = move rest
+            if !format_allowed(options, first.format) {
+                return .Err(.Failed { message: "queued mock barcode format did not match requested formats" })
+            }
+            if first.payload.len() > MAX_BARCODE_PAYLOAD_BYTES || first.raw_bytes.len() > MAX_BARCODE_PAYLOAD_BYTES {
+                return .Err(.Failed { message: "decoded barcode payload exceeds maximum size" })
+            }
+            .Ok(first)
+        })
+        match move res {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+}

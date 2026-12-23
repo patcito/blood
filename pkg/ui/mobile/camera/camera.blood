@@ -1,0 +1,131 @@
+/// Mobile camera permission and QR/barcode scanning capability (`namespace ui.mobile.camera`).
+///
+/// Wire `Host.Memory` in `blood test` and the native iOS (`AVFoundation`) or Android
+/// (`CameraX` / `Camera2` via JNI) host bridge in mobile app entry points.
+namespace ui.mobile.camera
+
+/// Maximum decoded barcode payload size in bytes.
+pub const MAX_BARCODE_PAYLOAD_BYTES: u64 = 65536u64
+
+/// Maximum number of barcode formats accepted in a single `ScanOptions` request.
+pub const MAX_SCAN_FORMATS: u64 = 16u64
+
+/// Maximum byte length of an optional scanner prompt string.
+pub const MAX_PROMPT_BYTES: u64 = 256u64
+
+/// OS camera authorization state.
+@derive(Copy, Eq, Hash, Show)
+pub enum PermissionStatus {
+    /// The user has not yet been prompted for camera access.
+    NotDetermined,
+    /// Camera access is authorized.
+    Granted,
+    /// The user explicitly denied camera access.
+    Denied,
+    /// Camera access is restricted by OS policy (e.g. parental controls or MDM).
+    Restricted,
+}
+
+/// Supported 1D and 2D barcode symbologies.
+@derive(Copy, Eq, Hash, Show)
+pub enum BarcodeFormat {
+    Qr,
+    Aztec,
+    Pdf417,
+    DataMatrix,
+    Code128,
+    Ean13,
+    UpcE,
+}
+
+/// Physical camera lens facing direction.
+@derive(Copy, Eq, Hash, Show)
+pub enum Facing {
+    Back,
+    Front,
+}
+
+/// Failure returned by a `Host` operation.
+@derive(Eq, Show)
+pub enum Error {
+    /// Camera permission was denied or not yet granted.
+    PermissionDenied,
+    /// Camera access is restricted by device policy.
+    Restricted,
+    /// The user dismissed the scanner without scanning a code.
+    Cancelled,
+    /// The active platform or device has no supported camera/scanner.
+    Unsupported,
+    /// Request options failed validation.
+    InvalidInput { message: str },
+    /// The native camera or decoder reported an operational failure.
+    Failed { message: str },
+}
+
+/// Options for one-shot barcode / QR scanning.
+@derive(Eq, Show)
+pub struct ScanOptions {
+    /// Non-empty list of barcode formats to accept (defaults to QR only).
+    pub formats: Vec<BarcodeFormat> = [.Qr],
+    /// Camera lens to open (defaults to rear camera).
+    pub facing: Facing = .Back,
+    /// Whether to enable the camera torch/flash during scanning.
+    pub torch: bool = false,
+    /// Optional user-facing hint displayed in the scanner overlay.
+    pub prompt: Option<str> = .None,
+}
+
+/// Decoded barcode / QR scan result.
+@derive(Eq, Show)
+pub struct BarcodeResult {
+    /// Symbology matched by the native decoder.
+    pub format: BarcodeFormat,
+    /// Decoded UTF-8 payload text.
+    pub payload: str,
+    /// Raw payload bytes as returned by the decoder.
+    pub raw_bytes: Vec<u8>,
+}
+
+/// Validates `options` before crossing FFI or hitting a mock provider.
+pub fn validate_scan_options(options: ScanOptions) fails { Error } {
+    if options.formats.is_empty() {
+        fail Error.InvalidInput { message: "scan options must request at least one barcode format" }
+    }
+    if options.formats.len() > MAX_SCAN_FORMATS {
+        fail Error.InvalidInput { message: "scan options exceed maximum format count" }
+    }
+    if options.prompt is .Some(text) {
+        if text.len() > MAX_PROMPT_BYTES {
+            fail Error.InvalidInput { message: "scanner prompt exceeds maximum byte length" }
+        }
+        let bs: [u8] = text
+        if std.bytes.find_byte_opt(bs, 0u8) is .Some(_) {
+            fail Error.InvalidInput { message: "scanner prompt must not contain NUL bytes" }
+        }
+    }
+}
+
+/// Capability-gated host service for mobile camera permissions and QR/barcode scanning.
+pub service Host {
+    /// Returns the current OS camera authorization status without prompting.
+    fn permission_status() -> PermissionStatus fails { Error }
+    /// Prompts the user for camera authorization when `.NotDetermined` and returns the resulting status.
+    fn request_permission() -> PermissionStatus fails { Error }
+    /// Presents a one-shot barcode/QR scanner and returns the first matching code.
+    fn scan_barcode(options: ScanOptions) -> BarcodeResult fails { Error }
+}
+
+/// Returns the current camera authorization status through the active `Host`.
+pub fn permission_status() -> PermissionStatus needs { Host } fails { Error } {
+    Host.permission_status()?
+}
+
+/// Requests camera authorization through the active `Host`.
+pub fn request_permission() -> PermissionStatus needs { Host } fails { Error } {
+    Host.request_permission()?
+}
+
+/// Scans a single barcode or QR code through the active `Host`.
+pub fn scan_barcode(options: ScanOptions) -> BarcodeResult needs { Host } fails { Error } {
+    Host.scan_barcode(options)?
+}

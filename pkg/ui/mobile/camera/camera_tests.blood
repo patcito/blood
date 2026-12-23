@@ -1,0 +1,70 @@
+/// Unit tests for `ui.mobile.camera` (`Host`, validation, permissions, and `Host.Memory`).
+namespace ui.mobile.camera
+
+test "camera permission lifecycle and fail-closed scan gating" {
+    provide { Host.Memory } {
+        assert permission_status()? == .NotDetermined
+
+        // Scanning before permission is granted fails closed with PermissionDenied.
+        let before = try scan_barcode(ScanOptions {})
+        assert before is .Err(.PermissionDenied)
+        assert MemoryCtrl.scan_calls().is_empty()
+
+        // Requesting permission transitions NotDetermined -> Granted.
+        assert request_permission()? == .Granted
+        assert permission_status()? == .Granted
+
+        // Restricted status fails closed with Restricted.
+        MemoryCtrl.set_permission(.Restricted)
+        let restricted = try scan_barcode(ScanOptions {})
+        assert restricted is .Err(.Restricted)
+
+        // Denied status fails closed with PermissionDenied.
+        MemoryCtrl.set_permission(.Denied)
+        assert request_permission()? == .Denied
+        let denied = try scan_barcode(ScanOptions {})
+        assert denied is .Err(.PermissionDenied)
+    }
+}
+
+test "QR pairing code scan delivers payload in FIFO order and validates options" {
+    provide { Host.Memory } {
+        MemoryCtrl.set_permission(.Granted)
+
+        // Invalid options fail before recording a call.
+        assert (try scan_barcode(ScanOptions { formats: [] })) is .Err(.InvalidInput { .. })
+        assert (try scan_barcode(ScanOptions { prompt: .Some("bad\0prompt") })) is .Err(.InvalidInput { .. })
+        assert MemoryCtrl.scan_calls().is_empty()
+
+        let uri = "quic://192.168.1.10:4433?pin=5a478ad7200cd486"
+        let raw = std.bytes.of_str(uri)
+        MemoryCtrl.push_scan_result(BarcodeResult {
+            format: .Qr,
+            payload: uri.clone(),
+            raw_bytes: raw.clone(),
+        })
+
+        let options = ScanOptions {
+            formats: [.Qr, .Aztec],
+            facing: .Back,
+            torch: true,
+            prompt: .Some("Scan host pairing QR"),
+        }
+        let got = scan_barcode(options)?
+        assert got.format == .Qr && got.payload == uri && got.raw_bytes == raw
+        assert MemoryCtrl.scan_calls().len() == 1u64
+        assert MemoryCtrl.scan_calls()[0] == options
+
+        // Empty reply queue returns Cancelled.
+        assert (try scan_barcode(ScanOptions {})) is .Err(.Cancelled)
+
+        // One-shot error injection and reset.
+        MemoryCtrl.set_next_error(.Some(.Unsupported))
+        assert (try permission_status()) is .Err(.Unsupported)
+        assert permission_status()? == .Granted
+
+        MemoryCtrl.reset()
+        assert permission_status()? == .NotDetermined
+        assert MemoryCtrl.scan_calls().is_empty()
+    }
+}

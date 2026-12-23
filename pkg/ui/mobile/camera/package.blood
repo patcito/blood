@@ -1,0 +1,15 @@
+/// Optional mobile camera and QR/barcode scanning capability (`namespace ui.mobile.camera`).
+///
+/// Pure-Blood typed effect service (`Host`) and deterministic in-memory test double
+/// (`Host.Memory` / `MemoryCtrl`), paired with C23 ABI (`camera_abi.h`) and
+/// native iOS (`ios/camera_ios.m`) and Android (`android/camera_android.c`) host bridges.
+Package {
+    name: "ui.mobile.camera"
+    src: "."
+    caps: []
+    deps: []
+    batches: [
+        Batch { name: "ui.mobile.camera", include: ["pkg/ui/mobile/camera/*.blood"], exclude: ["pkg/ui/mobile/camera/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/ui/mobile/camera/*_tests.blood"] }
+    ]
+}
