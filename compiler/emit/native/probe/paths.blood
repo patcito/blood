@@ -196,6 +196,176 @@ priv fn np_path_has_dotdot_seg(path: str) -> bool {
     np_path_has_dotdot_seg_in(std.path.host_flavor(), path)
 }
 
+priv fn np_path_has_newline(path: str) -> bool {
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == '\n' || b == '\r' { return true }
+    }
+    false
+}
+
+priv const NP_EMBED_DIR_EQ: str = "--embed-dir="
+
+/// One Clang preprocessor/cc1 forwarder decoded at `flags[i]`, shared across embed-dir watching,
+/// module detection, and external pre-spawn confinement.
+priv enum NpFwdFlag {
+    None
+    /// Separate forwarder (`-Xclang <arg>`, `-Xpreprocessor <arg>`, `-Xarch_* <arg>`): 2 tokens.
+    Separate { fwd: str, arg: str }
+    /// Trailing separate forwarder with no following argument: 1 token.
+    MissingArg { fwd: str }
+    /// Joined `-Xclang=<arg>`: 1 token.
+    JoinedEq { arg: str }
+    /// Comma-separated `-Wp,<segs...>`: 1 token.
+    Wp { raw: str }
+}
+
+priv fn np_decode_fwd_at(flags: Vec<str>, i: u64) -> NpFwdFlag {
+    if i >= flags.len() { return .None }
+    let f = flags[i]
+    if f.starts_with("-Wp,") {
+        return .Wp { raw: f.clone() }
+    }
+    if f.starts_with("-Xclang=") {
+        return .JoinedEq { arg: f[8..f.len()].clone() }
+    }
+    if np_is_cc_forwarder(f) {
+        if i + 1 >= flags.len() {
+            return .MissingArg { fwd: f.clone() }
+        }
+        return .Separate { fwd: f.clone(), arg: flags[i + 1].clone() }
+    }
+    .None
+}
+
+@derive(Copy)
+priv enum NpEmbedDirForm { None, Direct, Forwarded }
+
+/// Decoded `--embed-dir=<dir>` match at `flags[i]`.
+priv struct NpEmbedDirMatch {
+    priv form: NpEmbedDirForm = .None
+    priv dirs: Vec<str> = []
+    priv step: u64 = 0
+}
+
+priv fn np_wp_embed_dirs(wp_flag: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for seg in wp_flag[4..wp_flag.len()].clone().split(",") {
+        if seg.starts_with(NP_EMBED_DIR_EQ) {
+            out.push(seg[NP_EMBED_DIR_EQ.len()..seg.len()].clone())
+        }
+    }
+    out
+}
+
+/// Decode Clang's `--embed-dir=<dir>` operand(s) at `flags[i]` across all accepted spellings
+/// (direct, `-Xclang`, `-Xclang=`, `-Xpreprocessor`, `-Xarch_*`, and `-Wp,`). Shared SSOT across
+/// flag normalization and watched-root discovery (programmatic `NativePlan` only; `c_flag_allowed`
+/// rejects these for manifests).
+priv fn np_embed_dirs_at(flags: Vec<str>, i: u64) -> NpEmbedDirMatch {
+    if i >= flags.len() { return NpEmbedDirMatch {} }
+    let f = flags[i]
+    if f.starts_with(NP_EMBED_DIR_EQ) {
+        return NpEmbedDirMatch { form: .Direct, dirs: [f[NP_EMBED_DIR_EQ.len()..f.len()].clone()], step: 1 }
+    }
+    match np_decode_fwd_at(flags, i) {
+        .Separate { arg, .. } => {
+            if arg.starts_with(NP_EMBED_DIR_EQ) {
+                return NpEmbedDirMatch { form: .Forwarded, dirs: [arg[NP_EMBED_DIR_EQ.len()..arg.len()].clone()], step: 2 }
+            }
+            if arg.starts_with("-Wp,") {
+                let out = np_wp_embed_dirs(arg)
+                if out.len() > 0 { return NpEmbedDirMatch { form: .Forwarded, dirs: out, step: 2 } }
+            }
+        }
+        .JoinedEq { arg } => {
+            if arg.starts_with(NP_EMBED_DIR_EQ) {
+                return NpEmbedDirMatch { form: .Forwarded, dirs: [arg[NP_EMBED_DIR_EQ.len()..arg.len()].clone()], step: 1 }
+            }
+        }
+        .Wp { raw } => {
+            let out = np_wp_embed_dirs(raw)
+            if out.len() > 0 { return NpEmbedDirMatch { form: .Forwarded, dirs: out, step: 1 } }
+        }
+        .MissingArg { .. } | .None => ()
+    }
+    NpEmbedDirMatch {}
+}
+
+/// Whether `flags` carries any `--embed-dir=<dir>` whose operand contains a `..` segment
+/// (Clang resolves symlink-climbing embed roots through the kernel rather than lexically).
+priv fn np_flags_have_dotdot_embed_dir(flags: Vec<str>) -> bool {
+    let i: u64 = 0
+    while i < flags.len() {
+        let m = np_embed_dirs_at(flags, i)
+        if m.step > 0 {
+            for d in m.dirs {
+                if np_path_has_dotdot_seg(d) { return true }
+            }
+            i += m.step
+            continue
+        }
+        i += if np_flag_takes_next_arg(flags[i]) && i + 1 < flags.len() { 2 } else { 1 }
+    }
+    false
+}
+
+priv fn np_is_module_flag(f: str) -> bool {
+    f == "-fmodules"
+        || f == "-fcxx-modules"
+        || f == "-fmodules-ts"
+        || f == "-fimplicit-module-maps"
+        || f.starts_with("-fmodules=")
+        || f.starts_with("-fmodule-map-file=")
+        || f.starts_with("-fmodule-file=")
+        || f.starts_with("-fprebuilt-module-path=")
+}
+
+priv fn np_wp_enables_modules(wp_flag: str) -> bool {
+    for seg in wp_flag[4..wp_flag.len()].clone().split(",") {
+        if np_is_module_flag(seg) { return true }
+    }
+    false
+}
+
+/// Whether `flags` enables Clang modules (directly or through a preprocessor/cc1 forwarder):
+/// Clang emits module-imported headers in `-MD -MF` depfiles while omitting them from
+/// `-header-include-file`, so callers must fail closed (`probe_inc_ok = false`) rather than
+/// treating omitted entries as raw `#embed` payloads.
+priv fn np_flags_enable_modules(flags: Vec<str>) -> bool {
+    let i: u64 = 0
+    while i < flags.len() {
+        let f = flags[i]
+        if np_is_module_flag(f) { return true }
+        match np_decode_fwd_at(flags, i) {
+            .Separate { arg, .. } => {
+                if np_is_module_flag(arg) || (arg.starts_with("-Wp,") && np_wp_enables_modules(arg)) {
+                    return true
+                }
+                i += 2
+                continue
+            }
+            .JoinedEq { arg } => {
+                if np_is_module_flag(arg) { return true }
+                i += 1
+                continue
+            }
+            .Wp { raw } => {
+                if np_wp_enables_modules(raw) { return true }
+                i += 1
+                continue
+            }
+            .MissingArg { .. } => {
+                i += 1
+                continue
+            }
+            .None => ()
+        }
+        i += if np_flag_takes_next_arg(f) && i + 1 < flags.len() { 2 } else { 1 }
+    }
+    false
+}
+
 fn np_resolve_dep_dotdot_path(path: str) -> Option<str> needs { std.os.Libc } {
     if std.os.target() == std.os.Os.Windows {
         // On Windows, Win32 `CreateFileW` / `clang -E` folds `..` lexically BEFORE walking NTFS

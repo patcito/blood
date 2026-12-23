@@ -71,9 +71,10 @@ priv const WINDOWS_NATIVE_FORWARD_FLAGS: [str; 3] = [
     "-fdebug-compilation-dir=.",
 ]
 
-/// Normalize relative `-I` / `-isystem` / `-iquote` / `-idirafter` / `-F` / `-iframework` paths in
-/// `flags` via lexical symlink+case-preserving `np_lexical_abs_preserve_case` so cold `"inc"` and
-/// warm `"C:/.../inc"` spell identical probes, `-c` (`__FILE__` in headers), and cache keys.
+/// Normalize relative `-I` / `-isystem` / `-iquote` / `-idirafter` / `-F` / `-iframework` /
+/// programmatic `--embed-dir=<dir>` paths in `flags` via lexical symlink+case-preserving
+/// `np_lexical_abs_preserve_case` so cold `"inc"` and warm `"C:/.../inc"` spell identical probes,
+/// `-c` (`__FILE__` in headers), and cache keys. Empty `--embed-dir=` normalizes to CWD.
 priv fn native_normalize_search_flags(flags: Vec<str>) -> Vec<str> {
     let out: Vec<str> = Vec.with_capacity(flags.len())
     let i: u64 = 0
@@ -88,6 +89,23 @@ priv fn native_normalize_search_flags(flags: Vec<str>) -> Vec<str> {
             } else {
                 i += 1
             }
+            continue
+        }
+        let em = np_embed_dirs_at(flags, i)
+        if em.step > 0 {
+            if em.form is .Direct && em.dirs.len() == 1 {
+                let tail = em.dirs[0]
+                if tail == "" {
+                    out.push("${NP_EMBED_DIR_EQ}${np_lexical_abs_preserve_case(".")}")
+                } else if !np_path_has_dotdot_seg(tail) {
+                    out.push("${NP_EMBED_DIR_EQ}${np_lexical_abs_preserve_case(tail)}")
+                } else {
+                    out.push(f.clone())
+                }
+            } else {
+                for k in 0..em.step { out.push(flags[i + k].clone()) }
+            }
+            i += em.step
             continue
         }
         if (f == "-I" || f == "-isystem" || f == "-iquote" || f == "-idirafter" || f == "-F" || f == "-iframework")
