@@ -112,11 +112,14 @@ test "gen-std-sig refuses a bad mode with exit 2 and a missing tree with exit 1"
 }
 
 test "headers, bodies and clauses: the fn body brace and one-line definitions" {
-    assert sig_body_brace("fn f() -> u8 { 1 }") is .Some(13)
-    assert sig_body_brace("fn f() needs {") is .None
-    assert sig_body_brace("fn f() needs { A } fails {") is .None
-    assert sig_body_brace("fn f(x: T) from { x } {") is .Some(22)
-    assert sig_body_brace("fn g(x: T) requires x is Some { .. } {") is .Some(37)
+    assert sig_body_brace("fn f() -> u8 { 1 }") == .Body(13)
+    assert sig_body_brace("fn f() needs {") == .Open
+    assert sig_body_brace("fn f() needs { A }") == .Open
+    assert sig_body_brace("fn f() needs { S } requires x") == .Open
+    assert sig_body_brace("fn f(x: E) requires x is Foo { 1 }") == .MaybeBody(29)
+    assert sig_body_brace("fn f() needs { A } fails {") == .Open
+    assert sig_body_brace("fn f(x: T) from { x } {") == .Body(22)
+    assert sig_body_brace("fn g(x: T) requires x is Some { .. } {") == .Body(37)
     assert sig_cut_body("fn f() -> str { \"}\" }") == "fn f() -> str"
     assert sig_brace_close_at("{ a { b } }", 0) is .Some(10)
     assert sig_brace_close_at("{ a { b }", 0) is .None
@@ -754,6 +757,98 @@ test "gen-std-sig (#1524 P1): raw string const brackets do not trigger array ski
     assert !failed && errs.len() == 0u64
     let want: str = "const alpha.S: str = r#\"\"[\"#\nconst alpha.T: str = r\"[\"\nconst alpha.ARR: [str; 2]\nfn alpha.after() -> u8\nimpl std.Show for alpha.Error\nimpl std.Show for beta.Error\n"
     assert out == want
+}
+
+test "gen-std-sig: ignores arrows inside generic impl angle brackets" {
+    let src: str = "namespace demo;\nimpl<F: fn(u32) -> MyRet, U> MyTrait for U { fn run() {} }\nimpl<T: Foo<(u32) -> u32>> MyTrait<fn(u32) -> u32> for MyType { fn run() {} }\n"
+    let (out, failed, errs) = sig_of(["/r/pkg/impl.blood"], [src])
+    assert !failed && errs.len() == 0u64
+    assert out == "impl<F: fn(u32) -> MyRet, U> demo.MyTrait for U\nimpl<T: Foo<(u32) -> u32>> demo.MyTrait<fn(u32) -> u32> for demo.MyType\n"
+}
+
+test "gen-std-sig: normalizes trailing bare closure fields before closing brace" {
+    let src: str = "namespace demo;\npub struct Hooks {\n    cb: |u32|\n}\npub struct HooksComma {\n    cb: |u32|,\n}\n"
+    let (out, failed, errs) = sig_of(["/r/pkg/hooks.blood"], [src])
+    assert !failed && errs.len() == 0u64
+    assert out == "struct demo.Hooks { cb: u32 -> () }\nstruct demo.HooksComma { cb: u32 -> () }\n"
+}
+
+test "gen-std-sig: ignores pipe-closure syntax inside default string literals" {
+    let src: str = "namespace demo;\npub fn sep(s: str = \"|a| -> b\") -> u32 { 1 }\npub struct Sep {\n    s: str = \"|| -> b\",\n}\n"
+    let (out, failed, errs) = sig_of(["/r/pkg/lit.blood"], [src])
+    assert !failed && errs.len() == 0u64
+    assert out == "fn demo.sep(s: str = \"|a| -> b\") -> u32\nstruct demo.Sep { s: str = \"|| -> b\" }\n"
+}
+
+test "gen-std-sig: suppresses invalid signatures and matches awk validator edge cases" {
+    let src: str = "namespace demo;\npub fn bad x: u8) -> u8 { 0 }\npub fn ok() -> u8 { 1 }\n"
+    let (out, failed, errs) = sig_of(["/r/pkg/bad.blood"], [src])
+    assert failed && errs.len() == 1u64
+    assert errs[0] == "gen-std-sig: unbalanced ')' in emitted signature: fn demo.bad x: u8) -> u8 at /r/pkg/bad.blood:2"
+    assert out == "fn demo.ok() -> u8\n"
+
+    let (tab_out, tab_fail, tab_errs) = sig_of(["/r/pkg/tab.blood"], ["namespace demo;\npub fn good\tdefault\tbad() -> u32 { 0 }\n"])
+    assert tab_fail && tab_errs.len() == 1u64 && tab_out == ""
+    assert sig_validate_line("fn demo.f(a: ||| -> u8) -> u8") is .Some(_)
+    assert sig_validate_line("fn demo.f(a: ||a| -> u8) -> u8") is .Some(_)
+    let (pipe_out, pipe_fail, pipe_errs) = sig_of(["/r/pkg/pipe.blood"], ["namespace demo;\npub fn f(a: ||| -> u8) -> u8 { 0 }\n"])
+    assert pipe_fail && pipe_errs.len() == 1u64 && pipe_out == ""
+}
+
+test "gen-std-sig: feeds clause continuations and next-line bodies without misclassifying braced clauses" {
+    let src: str = "namespace demo;\npub trait T {\n    fn f(x: Option<u32>) -> u32 requires x is .Some { v }\n        ensures { r => r > 0 } { 1 }\n    fn q() -> str ensures { r => r == \"{\" }\n    fn g() -> u32;\n    fn rb(x: Option<u32>) -> u32 requires x is .Some { v }\n\n        && v > 0\n    { v }\n    fn wu(x: E) -> u32\n        requires x is Foo { 1 }\n    fn tc(x: E) -> char requires x is Foo { '}' }\n    fn after_twu() -> u32;\n}\npub fn m(x: Option<u32>) -> u32 requires x is .Some { v }\n    ensures { r => r > 0 } { 1 }\npub fn after_m() -> u32 { 0 }\npub fn h(x: u32) -> u32 fails { E }\n    needs { N } { x }\npub fn after_h() -> u32 { 1 }\npub fn next_brace(x: u32) -> u32 fails { E }\n{\n    x\n}\npub fn ens_brace() -> str ensures { r => r == \"{\" }\n{ \"{\" }\npub fn req_brace(x: Option<u32>) -> u32 requires x is .Some { v }\n\n{ v }\npub fn req_and(x: Option<u32>) -> u32\n    requires x is .Some { v }\n    && v > 0 { v }\npub fn req_unit(x: E) -> u32 requires x is Foo { 1 }\npub fn req_rchar(x: E) -> char requires x is Foo { '}' }\npub fn req_lchar(x: E) -> char requires x is Foo { '{' }\npub fn after_ru() -> u32 { 2 }\npub fn wrap_unit(x: E) -> u32\n    requires x is Foo { 1 }\nfn after_wu() -> u32 { 2 }\npub fn wrap_pat(x: Option<u32>) -> u32\n    requires x is .Some { v }\n{ v }\nimpl Marker for Neverfails {}\npub fn kept() -> u32 { 3 }\n"
+    let (out, failed, errs) = sig_of(["/r/pkg/clause.blood"], [src])
+    assert !failed && errs.len() == 0u64
+    assert out == "trait demo.T\nfn demo.T.f(x: Option<u32>) -> u32 requires x is .Some { v } ensures { r => r > 0 }\nfn demo.T.q() -> str ensures { r => r == \"{\" }\nfn demo.T.g() -> u32\nfn demo.T.rb(x: Option<u32>) -> u32 requires x is .Some { v } && v > 0\nfn demo.T.wu(x: E) -> u32 requires x is Foo\nfn demo.T.tc(x: E) -> char requires x is Foo\nfn demo.T.after_twu() -> u32\nfn demo.m(x: Option<u32>) -> u32 requires x is .Some { v } ensures { r => r > 0 }\nfn demo.after_m() -> u32\nfn demo.h(x: u32) -> u32 fails { E } needs { N }\nfn demo.after_h() -> u32\nfn demo.next_brace(x: u32) -> u32 fails { E }\nfn demo.ens_brace() -> str ensures { r => r == \"{\" }\nfn demo.req_brace(x: Option<u32>) -> u32 requires x is .Some { v }\nfn demo.req_and(x: Option<u32>) -> u32 requires x is .Some { v } && v > 0\nfn demo.req_unit(x: E) -> u32 requires x is Foo\nfn demo.req_rchar(x: E) -> char requires x is Foo\nfn demo.req_lchar(x: E) -> char requires x is Foo\nfn demo.after_ru() -> u32\nfn demo.wrap_unit(x: E) -> u32 requires x is Foo\nfn demo.after_wu() -> u32\nfn demo.wrap_pat(x: Option<u32>) -> u32 requires x is .Some { v }\nimpl demo.Marker for demo.Neverfails\nfn demo.kept() -> u32\n"
+}
+
+test "gen-std-sig: skips quoted braces and multiline headers in test blocks and diagnoses unclosed ones" {
+    let src: str = "namespace demo;\ntest \"formats {\" {\n    let a = 1\n}\npub fn after_open() -> u32 { 1 }\ntest \"formats {x}\" {\n    let b = 2\n}\npub fn after_pair() -> u32 { 2 }\ntest r#\"{\"# { let c = 3 }\npub fn after_raw() -> u32 { 3 }\ntest \"multiline header\"\n{\n    let d = 4\n}\npub fn after_ml() -> u32 { 4 }\n"
+    let (out, failed, errs) = sig_of(["/r/pkg/test_skip.blood"], [src])
+    assert !failed && errs.len() == 0u64
+    assert out == "fn demo.after_open() -> u32\nfn demo.after_pair() -> u32\nfn demo.after_raw() -> u32\nfn demo.after_ml() -> u32\n"
+
+    let (unc_out, unc_fail, unc_errs) = sig_of(
+        ["/r/pkg/unclosed.blood", "/r/pkg/next.blood"],
+        ["test \"open\" {\n    let a = 1\n", "namespace demo;\npub fn kept() -> u32 { 1 }\n"],
+    )
+    assert unc_fail && unc_errs.len() == 1u64
+    assert unc_errs[0] == "gen-std-sig: unterminated block in /r/pkg/unclosed.blood:1"
+    assert unc_out == "fn demo.kept() -> u32\n"
+
+    let (_, eof_fail, eof_errs) = sig_of(["/r/pkg/eof.blood"], ["test \"header only\"\n"])
+    assert eof_fail && eof_errs.len() == 1u64
+    assert eof_errs[0] == "gen-std-sig: unterminated block in /r/pkg/eof.blood:1"
+
+    let (stray_out, stray_fail, stray_errs) = sig_of(["/r/pkg/stray.blood"], ["namespace demo;\ntest \"stray\"\n}\npub fn after() -> u32 { 1 }\n"])
+    assert stray_fail && stray_errs.len() == 1u64
+    assert stray_errs[0] == "gen-std-sig: unexpected '}' before block body at /r/pkg/stray.blood:3"
+    assert stray_out == "fn demo.after() -> u32\n"
+
+    let (miss_out, miss_fail, miss_errs) = sig_of(
+        ["/r/pkg/miss.blood"],
+        ["namespace demo;\ntest \"missing\"\npub fn lost() -> u32 { 1 }\ntest \"missing_attr\"\n@inline\npub fn lost2() -> u32 { 2 }\ntest \"missing_bare\"\nfn lost3() -> u32 { 3 }\ntest \"prop\"\n    (seed: u64)\n{\n    let _ = seed\n}\npub fn kept() -> u32 { 4 }\n"],
+    )
+    assert miss_fail && miss_errs.len() == 3u64
+    assert miss_errs[0] == "gen-std-sig: unterminated block in /r/pkg/miss.blood:2"
+    assert miss_errs[1] == "gen-std-sig: unterminated block in /r/pkg/miss.blood:4"
+    assert miss_errs[2] == "gen-std-sig: unterminated block in /r/pkg/miss.blood:7"
+    assert miss_out == "fn demo.lost() -> u32\nfn demo.lost2() -> u32\nfn demo.lost3() -> u32\nfn demo.kept() -> u32\n"
+}
+
+test "gen-std-sig: tracks braces inside multiline const struct initializers and diagnoses unclosed ones" {
+    let src: str = "namespace demo;\npub const S: Cfg = Cfg { items: [\n    1,\n]\n}\npub fn after_cs() -> u32 { 2 }\n"
+    let (out, failed, errs) = sig_of(["/r/pkg/cs.blood"], [src])
+    assert !failed && errs.len() == 0u64
+    assert out == "const demo.S: Cfg\nfn demo.after_cs() -> u32\n"
+
+    let (unc_out, unc_fail, unc_errs) = sig_of(
+        ["/r/pkg/cs_unc.blood", "/r/pkg/cs_next.blood"],
+        ["namespace demo;\npub const C: Cfg = Cfg { items: [\n    1,\n]\npub fn dropped() -> u32 { 1 }\n", "namespace demo;\npub fn kept() -> u32 { 2 }\n"],
+    )
+    assert unc_fail && unc_errs.len() == 1u64
+    assert unc_errs[0] == "gen-std-sig: unterminated initializer in /r/pkg/cs_unc.blood:2"
+    assert unc_out == "const demo.C: Cfg\nfn demo.kept() -> u32\n"
 }
 
 priv fn sig_scan_tree(root: str, mode: str) -> (str, bool, Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
