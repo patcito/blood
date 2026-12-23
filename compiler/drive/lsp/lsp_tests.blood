@@ -2749,3 +2749,263 @@ test "lsp_backend: go-to-definition resolves locals past 300 sequential let stat
         lt_assert_loc_at(lt_def_at(mut be, main_uri, 1i64, main_src, v299_use), main_uri, main_src, v299_def, 4u64)
     }
 }
+
+test "lsp nav: Self.Variant patterns resolve to enclosing enum in impl" {
+    if std.os.target_os() > 1 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "lsp-nav-self")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        std.os.mkdir_all("$root/src")?
+        lt_put("$root/package.blood", "Package { name: \"demo\" }\n")?
+        let main_src = std.text.join([
+            "namespace demo;",
+            "",
+            "priv trait Count { fn count(it: Self) -> u8 }",
+            "",
+            "priv enum Door { Open { n: u8 }, Shut }",
+            "",
+            "impl Count for Door {",
+            "    fn count(it: Self) -> u8 {",
+            "        match it {",
+            "            Self.Open { n } => n,",
+            "            Self.Shut => 0,",
+            "        }",
+            "    }",
+            "}",
+            "",
+        ], "\n")
+        lt_put("$root/src/main.blood", main_src)?
+
+        let root_uri = blood.lsp.path_to_uri(root)?
+        let main_uri = blood.lsp.path_to_uri("$root/src/main.blood")?
+        let be = lsp_backend_new(LspBackendConfig { identity: k2r_identity()? })
+        defer lsp_backend_close(mut be)
+        let _ = lsp_backend_handle(mut be, .Initialize { root_uri: .Some(root_uri), root_path: .None, encoding: .Utf8 })
+        let _ = lsp_backend_handle(mut be, .DidOpen { doc: lt_doc(main_uri.clone(), 1, main_src.clone()) })
+
+        let door_def = lt_find_byte(main_src, "enum Door") + 5
+        let self_open_head = lt_find_byte(main_src, "Self.Open { n }")
+        let self_open_member = self_open_head + 5
+        let self_shut = lt_find_byte(main_src, "Self.Shut =>") + 5
+        lt_assert_loc_at(lt_def_at(mut be, main_uri, 1, main_src, self_open_head), main_uri, main_src, door_def, 4)
+        lt_assert_loc_at(lt_def_at(mut be, main_uri, 1, main_src, self_open_member), main_uri, main_src, door_def, 4)
+        lt_assert_loc_at(lt_def_at(mut be, main_uri, 1, main_src, self_shut), main_uri, main_src, door_def, 4)
+
+        let r = lsp_type_resolver_new()
+        lsp_type_resolver_add(mut r, LspTypeEntry {
+            origin: LspNavOrigin { rel: "src/main.blood", pkg: "demo" },
+            ns: "demo",
+            label: "Door",
+            display: "demo.Door",
+            tag: "enum",
+            is_private: false,
+            def_index: 7,
+        })
+        lsp_type_resolver_add(mut r, LspTypeEntry {
+            origin: LspNavOrigin { rel: "src/main.blood", pkg: "demo" },
+            ns: "demo",
+            label: "Box",
+            display: "demo.Box",
+            tag: "struct",
+            is_private: false,
+            def_index: 8,
+        })
+        let ctx = LspNavCtx {
+            origin: LspNavOrigin { rel: "src/main.blood", pkg: "demo" },
+            raw: std.bytes.of_str("Self.Open"),
+            resolver: r.clone(),
+            self_target: .Some(7),
+        }
+        lsp_nav_emit_type_path(mut ctx, "demo", "Self.Open", blood.TextSpan { lo: 0, hi: 9 })
+        assert ctx.out.len() == 1
+        match ctx.out[0].target {
+            .Def { def_index } => assert def_index == 7,
+            _ => assert false,
+        }
+        let ctx_open = LspNavCtx {
+            origin: LspNavOrigin { rel: "src/main.blood", pkg: "demo" },
+            raw: std.bytes.of_str("Self.open"),
+            resolver: r.clone(),
+            self_target: .Some(7),
+        }
+        lsp_nav_emit_type_path(mut ctx_open, "demo", "Self.open", blood.TextSpan { lo: 0, hi: 9 })
+        assert ctx_open.out.len() == 0
+        let ctx_extra = LspNavCtx {
+            origin: LspNavOrigin { rel: "src/main.blood", pkg: "demo" },
+            raw: std.bytes.of_str("Self.Open.Extra"),
+            resolver: r.clone(),
+            self_target: .Some(7),
+        }
+        lsp_nav_emit_type_path(mut ctx_extra, "demo", "Self.Open.Extra", blood.TextSpan { lo: 0, hi: 15 })
+        assert ctx_extra.out.len() == 0
+        let ctx_struct = LspNavCtx {
+            origin: LspNavOrigin { rel: "src/main.blood", pkg: "demo" },
+            raw: std.bytes.of_str("Self.Foo"),
+            resolver: r,
+            self_target: .Some(8),
+        }
+        lsp_nav_emit_type_path(mut ctx_struct, "demo", "Self.Foo", blood.TextSpan { lo: 0, hi: 8 })
+        assert ctx_struct.out.len() == 0
+    }
+}
+
+test "lsp nav: let-pattern without else treats bare unit struct as type test" {
+    if std.os.target_os() > 1 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "lsp-nav-letpat")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        std.os.mkdir_all("$root/src")?
+        lt_put("$root/package.blood", "Package { name: \"demo\" }\n")?
+        let main_src = std.text.join([
+            "namespace demo;",
+            "",
+            "priv struct Mark {}",
+            "",
+            "priv fn check(m: Mark) -> u8 {",
+            "    let (Mark, _) = (m, 0u8)",
+            "    let second: Mark = m",
+            "    let _ = Mark",
+            "    let _ = second",
+            "    0",
+            "}",
+            "",
+        ], "\n")
+        lt_put("$root/src/main.blood", main_src)?
+
+        let root_uri = blood.lsp.path_to_uri(root)?
+        let main_uri = blood.lsp.path_to_uri("$root/src/main.blood")?
+        let be = lsp_backend_new(LspBackendConfig { identity: k2r_identity()? })
+        defer lsp_backend_close(mut be)
+        let _ = lsp_backend_handle(mut be, .Initialize { root_uri: .Some(root_uri), root_path: .None, encoding: .Utf8 })
+        let _ = lsp_backend_handle(mut be, .DidOpen { doc: lt_doc(main_uri.clone(), 1, main_src.clone()) })
+
+        let mark_def = lt_find_byte(main_src, "struct Mark") + 7
+        let pat_mark = lt_find_byte(main_src, "(Mark, _)") + 1
+        let later_mark = lt_find_byte(main_src, "let _ = Mark") + 8
+        lt_assert_loc_at(lt_def_at(mut be, main_uri, 1, main_src, pat_mark), main_uri, main_src, mark_def, 4)
+        lt_assert_loc_at(lt_def_at(mut be, main_uri, 1, main_src, later_mark), main_uri, main_src, mark_def, 4)
+    }
+}
+
+test "lsp nav: layer op sees later layer let state binding" {
+    if std.os.target_os() > 1 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "lsp-nav-layer")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        std.os.mkdir_all("$root/src")?
+        lt_put("$root/package.blood", "Package { name: \"demo\" }\n")?
+        let main_src = std.text.join([
+            "namespace demo;",
+            "",
+            "priv service Counter { fn get() -> i32 }",
+            "",
+            "priv layer CounterImpl(x: i32): Counter {",
+            "    fn get() -> i32 { x }",
+            "    let x: i32 = 1",
+            "}",
+            "",
+        ], "\n")
+        lt_put("$root/src/main.blood", main_src)?
+
+        let root_uri = blood.lsp.path_to_uri(root)?
+        let main_uri = blood.lsp.path_to_uri("$root/src/main.blood")?
+        let be = lsp_backend_new(LspBackendConfig { identity: k2r_identity()? })
+        defer lsp_backend_close(mut be)
+        let _ = lsp_backend_handle(mut be, .Initialize { root_uri: .Some(root_uri), root_path: .None, encoding: .Utf8 })
+        let _ = lsp_backend_handle(mut be, .DidOpen { doc: lt_doc(main_uri.clone(), 1, main_src.clone()) })
+
+        let state_x_def = lt_find_byte(main_src, "let x: i32 = 1") + 4
+        let op_x = lt_find_byte(main_src, "{ x }") + 2
+        lt_assert_loc_at(lt_def_at(mut be, main_uri, 1, main_src, op_x), main_uri, main_src, state_x_def, 1)
+    }
+}
+
+test "lsp nav: impl and derived-impl headers resolve Self and guard blanket type params" {
+    if std.os.target_os() > 1 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "lsp-nav-impl")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        std.os.mkdir_all("$root/src")?
+        lt_put("$root/package.blood", "Package { name: \"demo\" }\n")?
+        let main_src = std.text.join([
+            "namespace demo;",
+            "",
+            "priv struct Vec2 { x: i32, y: i32 }",
+            "priv struct T { v: i32 }",
+            "",
+            "priv trait Add<Rhs = Self> { fn add(a: Self, b: Rhs) -> Self }",
+            "priv trait Bound<X> {}",
+            "priv trait UseBound<X> {}",
+            "priv trait Derived<X> {}",
+            "priv trait Blanket { fn id(it: Self) -> Self }",
+            "priv trait Fallback {}",
+            "",
+            "impl Add<Self> for Vec2 {",
+            "    fn add(a: Self, b: Self) -> Self { a }",
+            "}",
+            "impl<T: Bound<Self>> UseBound<T> for Vec2 {}",
+            "@derive impl Derived<Self> for Vec2;",
+            "impl<T> Blanket for T {",
+            "    fn id(it: Self) -> Self { it }",
+            "}",
+            "",
+        ], "\n")
+        lt_put("$root/src/main.blood", main_src)?
+
+        let root_uri = blood.lsp.path_to_uri(root)?
+        let main_uri = blood.lsp.path_to_uri("$root/src/main.blood")?
+        let be = lsp_backend_new(LspBackendConfig { identity: k2r_identity()? })
+        defer lsp_backend_close(mut be)
+        let _ = lsp_backend_handle(mut be, .Initialize { root_uri: .Some(root_uri), root_path: .None, encoding: .Utf8 })
+        let _ = lsp_backend_handle(mut be, .DidOpen { doc: lt_doc(main_uri.clone(), 1, main_src.clone()) })
+
+        let vec2_def = lt_find_byte(main_src, "struct Vec2") + 7
+        let derived_def = lt_find_byte(main_src, "trait Derived") + 6
+        let add_self = lt_find_byte(main_src, "impl Add<Self>") + 9
+        let add_for_vec2 = lt_find_byte(main_src, "Add<Self> for Vec2") + 14
+        let bound_self = lt_find_byte(main_src, "Bound<Self>") + 6
+        let derive_line = lt_find_byte(main_src, "@derive impl Derived<Self> for Vec2;")
+        let derived_trait = derive_line + 13
+        let derived_self = derive_line + 21
+        let derived_for_vec2 = lt_find_byte_from(main_src, "for Vec2", derive_line) + 4
+        let blanket_for_t = lt_find_byte(main_src, "Blanket for T") + 12
+        let blanket_body = lt_find_byte(main_src, "fn id(it: Self) -> Self { it }")
+        let blanket_self_in = blanket_body + 10
+        let blanket_self_ret = blanket_body + 19
+
+        lt_assert_loc_at(lt_def_at(mut be, main_uri, 1, main_src, add_self), main_uri, main_src, vec2_def, 4)
+        lt_assert_loc_at(lt_def_at(mut be, main_uri, 1, main_src, add_for_vec2), main_uri, main_src, vec2_def, 4)
+        lt_assert_loc_at(lt_def_at(mut be, main_uri, 1, main_src, bound_self), main_uri, main_src, vec2_def, 4)
+        lt_assert_loc_at(lt_def_at(mut be, main_uri, 1, main_src, derived_trait), main_uri, main_src, derived_def, 7)
+        lt_assert_loc_at(lt_def_at(mut be, main_uri, 1, main_src, derived_self), main_uri, main_src, vec2_def, 4)
+        lt_assert_loc_at(lt_def_at(mut be, main_uri, 1, main_src, derived_for_vec2), main_uri, main_src, vec2_def, 4)
+        assert lt_def_at(mut be, main_uri, 1, main_src, blanket_for_t) is .None
+        assert lt_def_at(mut be, main_uri, 1, main_src, blanket_self_in) is .None
+        assert lt_def_at(mut be, main_uri, 1, main_src, blanket_self_ret) is .None
+
+        let fallback_src = std.text.join([
+            "namespace demo;",
+            "",
+            "priv trait Fallback {}",
+            "impl Fallback for Self {}",
+            "",
+        ], "\n")
+        let fr = lsp_type_resolver_new()
+        lsp_type_resolver_add(mut fr, LspTypeEntry {
+            origin: LspNavOrigin { rel: "src/fallback.blood", pkg: "demo" },
+            ns: "demo",
+            label: "Fallback",
+            display: "demo.Fallback",
+            tag: "trait",
+            is_private: false,
+            def_index: 9,
+        })
+        let fallback_nav = lsp_build_doc_nav(LspNavOrigin { rel: "src/fallback.blood", pkg: "demo" }, fallback_src, fr)
+        let fallback_self = lt_find_byte(fallback_src, "Fallback for Self") + 13
+        assert lsp_doc_nav_lookup(fallback_nav, fallback_self) is .None
+    }
+}

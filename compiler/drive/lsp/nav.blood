@@ -11,7 +11,7 @@ namespace blood.drive;
 
 priv const LSP_NAV_MAX_DEPTH: u32 = 256u32
 
-/// Target resolved by `LspDocNav.lookup` for `textDocument/definition`.
+/// Target resolved by `lsp_doc_nav_lookup` for `textDocument/definition`.
 @derive(Copy, Eq)
 priv enum LspNavTarget {
     /// Jump to an indexed workspace/dependency definition (`be.defs[def_index]`).
@@ -45,6 +45,7 @@ priv struct LspTypeResolver {
     by_file_priv: Map<str, u64> = Map.new()
     by_pkg_unqual_priv: Map<str, u64> = Map.new()
     tags: Map<u64, str> = Map.new()
+    labels: Map<u64, str> = Map.new()
     prelude: Map<str, str> = Map.new()
 }
 
@@ -98,6 +99,7 @@ priv fn lsp_type_resolver_new() -> LspTypeResolver {
 priv fn lsp_type_resolver_add(mut r: LspTypeResolver, entry: LspTypeEntry) {
     if !lsp_is_type_nav_tag(entry.tag) || entry.display.len() == 0u64 { return }
     r.tags.insert(entry.def_index, entry.tag.clone())
+    r.labels.insert(entry.def_index, entry.label.clone())
     if entry.is_private {
         if entry.origin.rel.len() > 0u64 {
             r.by_file_priv.insert("${entry.origin.rel}\n${entry.display}", entry.def_index)
@@ -418,17 +420,26 @@ priv fn lsp_nav_has_type_param(ctx: LspNavCtx, name: str) -> bool {
 }
 
 priv fn lsp_nav_emit_type_path(mut ctx: LspNavCtx, item_ns: str, name: str, span: blood.TextSpan) {
-    if name.len() == 0u64 { return }
-    if name == "Self" {
-        if ctx.self_target is .Some(di) {
-            if lsp_nav_head_span(ctx.raw.view_of(), span) is .Some(hsp) {
-                ctx.out.push(LspNavSpan { span: hsp, target: .Def { def_index: di } })
-            }
+    if name.len() == 0 { return }
+    let target: Option<u64> = if name == "Self" {
+        ctx.self_target
+    } else if name.starts_with("Self.") {
+        let member = name[5..name.len()].clone()
+        if member.len() == 0 || member.contains(".") {
+            .None
+        } else if std.text.byte(name, 5) < 65 || std.text.byte(name, 5) > 90 {
+            .None
+        } else if ctx.self_target is .Some(di) && ctx.resolver.tags.get_view(di) is .Some(tag) && tag == "enum" {
+            if ctx.resolver.labels.get_view(di) is .Some(label) && blood.resolve.nominal_spelling(label, member) { ctx.self_target } else { .None }
+        } else {
+            .None
         }
-        return
+    } else if !name.contains(".") && lsp_nav_has_type_param(ctx, name) {
+        .None
+    } else {
+        lsp_type_resolver_resolve(ctx.resolver, ctx.origin, item_ns, name)
     }
-    if !name.contains(".") && lsp_nav_has_type_param(ctx, name) { return }
-    if lsp_type_resolver_resolve(ctx.resolver, ctx.origin, item_ns, name) is .Some(di) {
+    if target is .Some(di) {
         if lsp_nav_head_span(ctx.raw.view_of(), span) is .Some(hsp) {
             ctx.out.push(LspNavSpan { span: hsp, target: .Def { def_index: di } })
         }
@@ -478,18 +489,21 @@ priv fn lsp_nav_walk_ty(mut ctx: LspNavCtx, surf: blood.Surface, item_ns: str, t
     }
 }
 
-priv fn lsp_nav_walk_generics(
+priv fn lsp_nav_push_generics(mut ctx: LspNavCtx, generics: Vec<blood.SurfaceGeneric>) {
+    for g in generics {
+        if g.name.len() > 0 {
+            ctx.type_params.push(g.name.clone())
+        }
+    }
+}
+
+priv fn lsp_nav_walk_generic_bounds(
     mut ctx: LspNavCtx,
     surf: blood.Surface,
     item_ns: str,
     generics: Vec<blood.SurfaceGeneric>,
     depth: u32,
 ) {
-    for g in generics {
-        if g.name.len() > 0u64 {
-            ctx.type_params.push(g.name.clone())
-        }
-    }
     for g in generics {
         for b in g.bounds {
             lsp_nav_walk_ty(mut ctx, surf, item_ns, b, depth)
@@ -501,6 +515,36 @@ priv fn lsp_nav_walk_generics(
             lsp_nav_walk_ty(mut ctx, surf, item_ns, d, depth)
         }
     }
+}
+
+priv fn lsp_nav_walk_generics(
+    mut ctx: LspNavCtx,
+    surf: blood.Surface,
+    item_ns: str,
+    generics: Vec<blood.SurfaceGeneric>,
+    depth: u32,
+) {
+    lsp_nav_push_generics(mut ctx, generics)
+    lsp_nav_walk_generic_bounds(mut ctx, surf, item_ns, generics, depth)
+}
+
+priv fn lsp_nav_walk_impl_header(
+    mut ctx: LspNavCtx,
+    surf: blood.Surface,
+    item_ns: str,
+    generics: Vec<blood.SurfaceGeneric>,
+    trait_ty: blood.SurfaceTyId,
+    for_ty: blood.SurfaceTyId,
+    depth: u32,
+) {
+    lsp_nav_push_generics(mut ctx, generics)
+    let self_target = lsp_nav_resolve_type_head(ctx, surf, item_ns, for_ty)
+    ctx.self_target = self_target
+    lsp_nav_walk_generic_bounds(mut ctx, surf, item_ns, generics, depth)
+    lsp_nav_walk_ty(mut ctx, surf, item_ns, trait_ty, depth)
+    ctx.self_target = .None
+    lsp_nav_walk_ty(mut ctx, surf, item_ns, for_ty, depth)
+    ctx.self_target = self_target
 }
 
 priv fn lsp_nav_walk_fails_row(
@@ -867,7 +911,7 @@ priv fn lsp_nav_walk_expr(mut ctx: LspNavCtx, surf: blood.Surface, item_ns: str,
             if otherwise is .Some(o) {
                 lsp_nav_walk_expr(mut ctx, surf, item_ns, o, next)
             }
-            lsp_nav_walk_pat(mut ctx, surf, item_ns, pat, otherwise is .Some, true, true, next)
+            lsp_nav_walk_pat(mut ctx, surf, item_ns, pat, true, true, true, next)
             cur = body
             continue
         }
@@ -982,7 +1026,7 @@ priv fn lsp_nav_resolve_type_head(ctx: LspNavCtx, surf: blood.Surface, item_ns: 
     let idx = blood.Ordinal.index(tid)
     if idx >= surf.types.len() { return .None }
     match surf.types[idx].kind {
-        .Path { name, .. } => lsp_type_resolver_resolve(ctx.resolver, ctx.origin, item_ns, name)
+        .Path { name, .. } => if !name.contains(".") && lsp_nav_has_type_param(ctx, name) { .None } else { lsp_type_resolver_resolve(ctx.resolver, ctx.origin, item_ns, name) }
         .View { elem } => lsp_nav_resolve_type_head(ctx, surf, item_ns, elem)
         _ => .None
     }
@@ -1123,6 +1167,7 @@ priv fn lsp_nav_walk_item(
             lsp_nav_walk_fails_row(mut ctx, surf, item_ns, fails_row, next)
             let loc_mark = ctx.locals.len()
             lsp_nav_bind_params(mut ctx, params)
+            let op_members: Vec<u64> = []
             for mid in members {
                 let mi = blood.Ordinal.index(mid)
                 if mi < surf.members.len() {
@@ -1137,9 +1182,12 @@ priv fn lsp_nav_walk_item(
                         .Cleanup { action, .. } => {
                             lsp_nav_walk_expr(mut ctx, surf, item_ns, action, next)
                         }
-                        _ => lsp_nav_walk_item(mut ctx, surf, item_ns, mem, true, next)
+                        _ => op_members.push(mi)
                     }
                 }
+            }
+            for mi in op_members {
+                lsp_nav_walk_item(mut ctx, surf, item_ns, surf.members[mi], true, next)
             }
             lsp_nav_truncate_locals(mut ctx, loc_mark)
         }
@@ -1151,10 +1199,7 @@ priv fn lsp_nav_walk_item(
             for t in items { lsp_nav_walk_ty(mut ctx, surf, item_ns, t, next) }
         }
         .Impl { generics, trait_ty, for_ty, members } => {
-            lsp_nav_walk_generics(mut ctx, surf, item_ns, generics, next)
-            lsp_nav_walk_ty(mut ctx, surf, item_ns, trait_ty, next)
-            lsp_nav_walk_ty(mut ctx, surf, item_ns, for_ty, next)
-            ctx.self_target = lsp_nav_resolve_type_head(ctx, surf, item_ns, for_ty)
+            lsp_nav_walk_impl_header(mut ctx, surf, item_ns, generics, trait_ty, for_ty, next)
             for mid in members {
                 let mi = blood.Ordinal.index(mid)
                 if mi < surf.members.len() {
@@ -1163,9 +1208,7 @@ priv fn lsp_nav_walk_item(
             }
         }
         .DerivedImpl { generics, trait_ty, for_ty } => {
-            lsp_nav_walk_generics(mut ctx, surf, item_ns, generics, next)
-            lsp_nav_walk_ty(mut ctx, surf, item_ns, trait_ty, next)
-            lsp_nav_walk_ty(mut ctx, surf, item_ns, for_ty, next)
+            lsp_nav_walk_impl_header(mut ctx, surf, item_ns, generics, trait_ty, for_ty, next)
         }
         .Alias { ty, rule } => {
             lsp_nav_walk_ty(mut ctx, surf, item_ns, ty, next)
