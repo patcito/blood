@@ -7,7 +7,7 @@ on:
 
 jobs:
   ios-sdk-compile:
-    runs-on: macos-15
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - name: Compile iOS Objective-C ARC bridges against iphoneos SDK
