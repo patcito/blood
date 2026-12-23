@@ -1,0 +1,204 @@
+/// Typed mobile device capabilities (`namespace ui.mobile.device`):
+/// secure storage, biometric authentication, local notifications, clipboard, and haptics.
+namespace ui.mobile.device
+
+/// Maximum byte length accepted for a credential `service_name` or `account` key.
+pub const MAX_KEY_BYTES: u64 = 256u64
+
+/// Maximum byte length accepted for a credential secret payload.
+pub const MAX_SECRET_BYTES: u64 = 65536u64
+
+/// Maximum byte length accepted for text arguments (notifications, prompts, clipboard).
+pub const MAX_TEXT_BYTES: u64 = 1048576u64
+
+/// Access-control protection class for items stored in Keychain / Android Keystore.
+@derive(Copy, Eq, Hash, Show)
+pub enum Protection {
+    /// Accessible only while the device is unlocked (`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`).
+    WhenUnlocked,
+    /// Accessible after first unlock since boot (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`).
+    AfterFirstUnlock,
+    /// Requires current enrolled biometry (`kSecAccessControlBiometryCurrentSet` / StrongBox auth).
+    BiometryCurrentSet,
+}
+
+/// Tactile impact intensity for `Haptics.impact`.
+@derive(Copy, Eq, Hash, Show)
+pub enum ImpactStyle {
+    Light,
+    Medium,
+    Heavy,
+    Soft,
+    Rigid,
+}
+
+/// Semantic notification haptic pattern for `Haptics.notify`.
+@derive(Copy, Eq, Hash, Show)
+pub enum HapticKind {
+    Success,
+    Warning,
+    Error,
+}
+
+/// Failure returned by mobile device capability services.
+@derive(Eq, Show)
+pub enum Error {
+    NotFound,
+    PermissionDenied,
+    Cancelled,
+    BiometryUnavailable,
+    Unsupported,
+    InvalidInput { message: str },
+    Failed { message: str },
+}
+
+/// Content for a local mobile notification.
+@derive(Eq, Show)
+pub struct Notification {
+    pub identifier: str,
+    pub title: str,
+    pub body: str,
+    pub channel_id: Option<str> = .None,
+}
+
+priv fn check_no_nul(value: str, label: str) fails { Error } {
+    let bs: [u8] = value
+    if std.bytes.find_byte_opt(bs, 0u8) is .Some(_) {
+        fail Error.InvalidInput { message: "$label must not contain NUL bytes" }
+    }
+}
+
+/// Validates a secure-storage `(service_name, account)` key pair.
+pub fn validate_key(service_name: str, account: str) fails { Error } {
+    if service_name.is_empty() || service_name.len() > MAX_KEY_BYTES {
+        fail Error.InvalidInput { message: "service_name must be 1..=256 bytes" }
+    }
+    if account.is_empty() || account.len() > MAX_KEY_BYTES {
+        fail Error.InvalidInput { message: "account must be 1..=256 bytes" }
+    }
+    check_no_nul(service_name, "service_name")?
+    check_no_nul(account, "account")?
+}
+
+/// Validates a secure-storage secret payload.
+pub fn validate_secret(secret: [u8]) fails { Error } {
+    if secret.is_empty() || secret.len() > MAX_SECRET_BYTES {
+        fail Error.InvalidInput { message: "secret must be 1..=65536 bytes" }
+    }
+}
+
+/// Validates a local notification payload.
+pub fn validate_notification(notification: Notification) fails { Error } {
+    if notification.identifier.is_empty() || notification.identifier.len() > MAX_KEY_BYTES {
+        fail Error.InvalidInput { message: "notification identifier must be 1..=256 bytes" }
+    }
+    if notification.title.is_empty() || notification.title.len() > MAX_TEXT_BYTES {
+        fail Error.InvalidInput { message: "notification title must be non-empty" }
+    }
+    if notification.body.len() > MAX_TEXT_BYTES {
+        fail Error.InvalidInput { message: "notification body exceeds maximum length" }
+    }
+    check_no_nul(notification.identifier, "identifier")?
+    check_no_nul(notification.title, "title")?
+    check_no_nul(notification.body, "body")?
+    if notification.channel_id is .Some(ch) {
+        if ch.is_empty() || ch.len() > MAX_KEY_BYTES {
+            fail Error.InvalidInput { message: "channel_id must be 1..=256 bytes" }
+        }
+        check_no_nul(ch, "channel_id")?
+    }
+}
+
+/// Validates text written to the mobile clipboard.
+pub fn validate_clipboard_text(text: str) fails { Error } {
+    if text.len() > MAX_TEXT_BYTES {
+        fail Error.InvalidInput { message: "clipboard text exceeds maximum length" }
+    }
+    check_no_nul(text, "clipboard text")?
+}
+
+/// Hardware-backed secure credential storage (iOS Keychain / Android Keystore).
+pub service SecureStore {
+    fn get(service_name: str, account: str) -> Vec<u8> fails { Error }
+    fn set(service_name: str, account: str, secret: [u8], protection: Protection) fails { Error }
+    fn delete(service_name: str, account: str) fails { Error }
+}
+
+/// Biometric user-presence verification (iOS LocalAuthentication / Android BiometricPrompt).
+pub service BiometricAuth {
+    fn can_evaluate() -> bool fails { Error }
+    fn authenticate(reason: str) fails { Error }
+}
+
+/// Local mobile notifications (iOS UNUserNotificationCenter / Android NotificationManager).
+pub service Notifier {
+    fn request_permission() -> bool fails { Error }
+    fn schedule(notification: Notification) fails { Error }
+    fn cancel(identifier: str) fails { Error }
+}
+
+/// Mobile text clipboard (iOS UIPasteboard / Android ClipboardManager).
+pub service Clipboard {
+    fn read_text() -> Option<str> fails { Error }
+    fn write_text(text: str) fails { Error }
+}
+
+/// Mobile haptic feedback (iOS UIFeedbackGenerator / Android VibrationEffect).
+pub service Haptics {
+    fn impact(style: ImpactStyle) fails { Error }
+    fn notify(kind: HapticKind) fails { Error }
+    fn selection() fails { Error }
+}
+
+/// Convenience wrappers delegating to the active services.
+pub fn secure_get(service_name: str, account: str) -> Vec<u8> needs { SecureStore } fails { Error } {
+    SecureStore.get(service_name, account)?
+}
+
+pub fn secure_set(service_name: str, account: str, secret: [u8], protection: Protection) needs { SecureStore } fails { Error } {
+    SecureStore.set(service_name, account, secret, protection)?
+}
+
+pub fn secure_delete(service_name: str, account: str) needs { SecureStore } fails { Error } {
+    SecureStore.delete(service_name, account)?
+}
+
+pub fn can_biometric_auth() -> bool needs { BiometricAuth } fails { Error } {
+    BiometricAuth.can_evaluate()?
+}
+
+pub fn authenticate_biometric(reason: str) needs { BiometricAuth } fails { Error } {
+    BiometricAuth.authenticate(reason)?
+}
+
+pub fn request_notify_permission() -> bool needs { Notifier } fails { Error } {
+    Notifier.request_permission()?
+}
+
+pub fn schedule_notification(notification: Notification) needs { Notifier } fails { Error } {
+    Notifier.schedule(notification)?
+}
+
+pub fn cancel_notification(identifier: str) needs { Notifier } fails { Error } {
+    Notifier.cancel(identifier)?
+}
+
+pub fn clipboard_read_text() -> Option<str> needs { Clipboard } fails { Error } {
+    Clipboard.read_text()?
+}
+
+pub fn clipboard_write_text(text: str) needs { Clipboard } fails { Error } {
+    Clipboard.write_text(text)?
+}
+
+pub fn haptic_impact(style: ImpactStyle) needs { Haptics } fails { Error } {
+    Haptics.impact(style)?
+}
+
+pub fn haptic_notify(kind: HapticKind) needs { Haptics } fails { Error } {
+    Haptics.notify(kind)?
+}
+
+pub fn haptic_selection() needs { Haptics } fails { Error } {
+    Haptics.selection()?
+}

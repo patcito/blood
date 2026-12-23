@@ -1,0 +1,17 @@
+/// Optional mobile device capabilities (`namespace ui.mobile.device`): secure credential
+/// storage, biometric authentication, local notifications, clipboard, and haptics.
+///
+/// Each capability is its own typed Blood effect service (`SecureStore`, `BiometricAuth`,
+/// `Notifier`, `Clipboard`, `Haptics`) with a deterministic in-memory test layer
+/// (`Host.Memory` / `MemoryCtrl`), C23 ABI (`device_abi.h`), and native iOS (`ios/device_ios.m`)
+/// and Android (`android/device_android.c`) host bridges.
+Package {
+    name: "ui.mobile.device"
+    src: "."
+    caps: []
+    deps: []
+    batches: [
+        Batch { name: "ui.mobile.device", include: ["pkg/ui/mobile/device/*.blood"], exclude: ["pkg/ui/mobile/device/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/ui/mobile/device/*_tests.blood"] }
+    ]
+}

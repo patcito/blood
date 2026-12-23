@@ -1,0 +1,68 @@
+/// Unit tests for `ui.mobile.device` capabilities and `Host.Memory`.
+namespace ui.mobile.device
+
+test "secure storage validates keys/secrets, enforces biometric protection, and deletes cleanly" {
+    provide { Host.Memory } {
+        assert (try secure_get("", "acct")) is .Err(.InvalidInput { .. })
+        assert (try secure_set("svc", "acct", b"", .WhenUnlocked)) is .Err(.InvalidInput { .. })
+        assert (try secure_get("svc", "acct")) is .Err(.NotFound)
+
+        secure_set("app.auth", "token", b"secret-1", .WhenUnlocked)?
+        assert MemoryCtrl.secret_count() == 1u64
+        assert secure_get("app.auth", "token")?.view_of().eq(b"secret-1")
+
+        // Biometry-protected secret fails closed when biometry is unavailable or cancelled.
+        secure_set("app.auth", "signing_key", b"key-bytes", .BiometryCurrentSet)?
+        assert secure_get("app.auth", "signing_key")?.view_of().eq(b"key-bytes")
+
+        MemoryCtrl.set_biometry(true, false)
+        assert (try secure_get("app.auth", "signing_key")) is .Err(.Cancelled)
+
+        MemoryCtrl.set_biometry(false, false)
+        assert !can_biometric_auth()?
+        assert (try secure_get("app.auth", "signing_key")) is .Err(.BiometryUnavailable)
+        assert (try authenticate_biometric("Unlock vault")) is .Err(.BiometryUnavailable)
+
+        MemoryCtrl.set_biometry(true, true)
+        assert can_biometric_auth()?
+        authenticate_biometric("Unlock vault")?
+        assert MemoryCtrl.auth_reasons() == ["Unlock vault"]
+
+        secure_delete("app.auth", "token")?
+        assert (try secure_get("app.auth", "token")) is .Err(.NotFound)
+        assert MemoryCtrl.secret_count() == 1u64
+    }
+}
+
+test "notifications, clipboard, and haptics validate inputs and record deterministic state" {
+    provide { Host.Memory } {
+        assert request_notify_permission()?
+        let note = Notification {
+            identifier: "msg-1",
+            title: "Session Ready",
+            body: "Connected to host",
+            channel_id: .Some("alerts"),
+        }
+        schedule_notification(note)?
+        assert MemoryCtrl.notifications().len() == 1u64
+        cancel_notification("msg-1")?
+        assert MemoryCtrl.cancelled_notifications() == ["msg-1"]
+
+        MemoryCtrl.set_notify_granted(false)
+        assert (try schedule_notification(Notification { identifier: "msg-2", title: "T", body: "B" })) is .Err(.PermissionDenied)
+
+        assert clipboard_read_text()? is .None
+        assert (try clipboard_write_text("bad\0clip")) is .Err(.InvalidInput { .. })
+        clipboard_write_text("hello mobile")?
+        assert clipboard_read_text()? == .Some("hello mobile")
+
+        haptic_impact(.Medium)?
+        haptic_notify(.Success)?
+        haptic_selection()?
+        assert MemoryCtrl.haptic_events() == [.Impact { style: .Medium }, .Notify { kind: .Success }, .Selection]
+
+        MemoryCtrl.reset()
+        assert clipboard_read_text()? is .None
+        assert MemoryCtrl.haptic_events().is_empty()
+    }
+}
