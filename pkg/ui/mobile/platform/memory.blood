@@ -1,0 +1,245 @@
+/// Deterministic in-memory test layer (`Host.Memory` / `MemoryCtrl`) for all six
+/// `ui.mobile.platform` services.
+namespace ui.mobile.platform
+
+priv struct MemoryState {
+    priv create_replies: Vec<PasskeyAttestation>,
+    priv auth_replies: Vec<PasskeyAssertion>,
+    priv push_token: PushToken,
+    priv push_messages: Vec<PushMessage>,
+    priv deep_links: Vec<str>,
+    priv opened_webviews: Vec<str>,
+    priv auth_callbacks: Vec<str>,
+    priv contact_replies: Vec<Option<ContactSummary>>,
+    priv device: DeviceInfo,
+    priv next_error: Option<Error>,
+}
+
+priv fn empty_memory_state() -> MemoryState {
+    MemoryState {
+        create_replies: [],
+        auth_replies: [],
+        push_token: PushToken { provider: .Apns, token: "mock-apns-token" },
+        push_messages: [],
+        deep_links: [],
+        opened_webviews: [],
+        auth_callbacks: [],
+        contact_replies: [],
+        device: DeviceInfo {
+            os_name: "iOS",
+            os_version: "18.0",
+            model: "iPhone16,1",
+            locale: "en_US",
+            timezone: "UTC",
+        },
+        next_error: .None,
+    }
+}
+
+priv fn take_error(mut st: MemoryState) -> Option<Error> {
+    let e = st.next_error.clone()
+    st.next_error = .None
+    e
+}
+
+/// Control and inspection service paired with `Host.Memory`.
+pub service MemoryCtrl {
+    fn push_passkey_attestation(attestation: PasskeyAttestation)
+    fn push_passkey_assertion(assertion: PasskeyAssertion)
+    fn set_push_token(token: PushToken)
+    fn push_remote_message(message: PushMessage)
+    fn push_deep_link(url: str)
+    fn push_auth_callback(url: str)
+    fn push_contact(contact: Option<ContactSummary>)
+    fn set_device_info(info: DeviceInfo)
+    fn set_next_error(err: Option<Error>)
+    fn opened_webviews() -> Vec<str>
+    fn reset()
+}
+
+/// Namespace anchor for `Host.Memory`.
+@derive(Copy)
+pub struct Host {}
+
+/// Pure, deterministic layer providing all six `ui.mobile.platform` services for `blood test`.
+pub layer Host.Memory: PasskeyAuth, RemotePush, DeepLinks, WebBrowser, Contacts, DeviceMetadata, MemoryCtrl {
+    let state: std.sync.Shared<std.sync.Mutex<MemoryState>> =
+        std.sync.Shared.new_mutex<MemoryState>(empty_memory_state())
+
+    fn push_passkey_attestation(attestation: PasskeyAttestation) {
+        std.sync.Shared.with_mutex<MemoryState, ()>(state, |mut st: MemoryState| {
+            st.create_replies.push(attestation.clone())
+        })
+    }
+
+    fn push_passkey_assertion(assertion: PasskeyAssertion) {
+        std.sync.Shared.with_mutex<MemoryState, ()>(state, |mut st: MemoryState| {
+            st.auth_replies.push(assertion.clone())
+        })
+    }
+
+    fn set_push_token(token: PushToken) {
+        std.sync.Shared.with_mutex<MemoryState, ()>(state, |mut st: MemoryState| {
+            st.push_token = token.clone()
+        })
+    }
+
+    fn push_remote_message(message: PushMessage) {
+        std.sync.Shared.with_mutex<MemoryState, ()>(state, |mut st: MemoryState| {
+            st.push_messages.push(message.clone())
+        })
+    }
+
+    fn push_deep_link(url: str) {
+        std.sync.Shared.with_mutex<MemoryState, ()>(state, |mut st: MemoryState| {
+            st.deep_links.push(url.clone())
+        })
+    }
+
+    fn push_auth_callback(url: str) {
+        std.sync.Shared.with_mutex<MemoryState, ()>(state, |mut st: MemoryState| {
+            st.auth_callbacks.push(url.clone())
+        })
+    }
+
+    fn push_contact(contact: Option<ContactSummary>) {
+        std.sync.Shared.with_mutex<MemoryState, ()>(state, |mut st: MemoryState| {
+            st.contact_replies.push(contact.clone())
+        })
+    }
+
+    fn set_device_info(info: DeviceInfo) {
+        std.sync.Shared.with_mutex<MemoryState, ()>(state, |mut st: MemoryState| {
+            st.device = info.clone()
+        })
+    }
+
+    fn set_next_error(err: Option<Error>) {
+        std.sync.Shared.with_mutex<MemoryState, ()>(state, |mut st: MemoryState| {
+            st.next_error = err.clone()
+        })
+    }
+
+    fn opened_webviews() -> Vec<str> {
+        std.sync.Shared.with_mutex<MemoryState, Vec<str>>(state, |mut st: MemoryState| {
+            st.opened_webviews.clone()
+        })
+    }
+
+    fn reset() {
+        std.sync.Shared.with_mutex<MemoryState, ()>(state, |mut st: MemoryState| {
+            st = empty_memory_state()
+        })
+    }
+
+    fn create(request: PasskeyCreateRequest) -> PasskeyAttestation fails { Error } {
+        validate_passkey_create(request)?
+        let res = std.sync.Shared.with_mutex<MemoryState, Result<PasskeyAttestation, Error>>(state, |mut st: MemoryState| {
+            if take_error(mut st) is .Some(e) { return .Err(e) }
+            if st.create_replies.is_empty() { return .Err(.Cancelled) }
+            let first = st.create_replies[0].clone()
+            let rest: Vec<PasskeyAttestation> = []
+            for i in 1u64..st.create_replies.len() { rest.push(st.create_replies[i].clone()) }
+            st.create_replies = move rest
+            .Ok(first)
+        })
+        match move res { .Ok(v) => v, .Err(e) => fail e }
+    }
+
+    fn authenticate(request: PasskeyGetRequest) -> PasskeyAssertion fails { Error } {
+        validate_passkey_get(request)?
+        let res = std.sync.Shared.with_mutex<MemoryState, Result<PasskeyAssertion, Error>>(state, |mut st: MemoryState| {
+            if take_error(mut st) is .Some(e) { return .Err(e) }
+            if st.auth_replies.is_empty() { return .Err(.Cancelled) }
+            let first = st.auth_replies[0].clone()
+            let rest: Vec<PasskeyAssertion> = []
+            for i in 1u64..st.auth_replies.len() { rest.push(st.auth_replies[i].clone()) }
+            st.auth_replies = move rest
+            .Ok(first)
+        })
+        match move res { .Ok(v) => v, .Err(e) => fail e }
+    }
+
+    fn register_token() -> PushToken fails { Error } {
+        let res = std.sync.Shared.with_mutex<MemoryState, Result<PushToken, Error>>(state, |mut st: MemoryState| {
+            if take_error(mut st) is .Some(e) { return .Err(e) }
+            .Ok(st.push_token.clone())
+        })
+        match move res { .Ok(v) => v, .Err(e) => fail e }
+    }
+
+    fn poll_message() -> Option<PushMessage> fails { Error } {
+        let res = std.sync.Shared.with_mutex<MemoryState, Result<Option<PushMessage>, Error>>(state, |mut st: MemoryState| {
+            if take_error(mut st) is .Some(e) { return .Err(e) }
+            if st.push_messages.is_empty() { return .Ok(.None) }
+            let first = st.push_messages[0].clone()
+            let rest: Vec<PushMessage> = []
+            for i in 1u64..st.push_messages.len() { rest.push(st.push_messages[i].clone()) }
+            st.push_messages = move rest
+            .Ok(.Some(first))
+        })
+        match move res { .Ok(v) => v, .Err(e) => fail e }
+    }
+
+    fn poll_link() -> Option<str> fails { Error } {
+        let res = std.sync.Shared.with_mutex<MemoryState, Result<Option<str>, Error>>(state, |mut st: MemoryState| {
+            if take_error(mut st) is .Some(e) { return .Err(e) }
+            if st.deep_links.is_empty() { return .Ok(.None) }
+            let first = st.deep_links[0].clone()
+            let rest: Vec<str> = []
+            for i in 1u64..st.deep_links.len() { rest.push(st.deep_links[i].clone()) }
+            st.deep_links = move rest
+            .Ok(.Some(first))
+        })
+        match move res { .Ok(v) => v, .Err(e) => fail e }
+    }
+
+    fn open_webview(url: str) fails { Error } {
+        validate_https_url(url)?
+        let res = std.sync.Shared.with_mutex<MemoryState, Result<(), Error>>(state, |mut st: MemoryState| {
+            if take_error(mut st) is .Some(e) { return .Err(e) }
+            st.opened_webviews.push(url.clone())
+            .Ok(())
+        })
+        match move res { .Ok(_) => (), .Err(e) => fail e }
+    }
+
+    fn start_auth_session(url: str, callback_scheme: str) -> str fails { Error } {
+        validate_https_url(url)?
+        if callback_scheme.is_empty() || callback_scheme.len() > 64u64 {
+            fail Error.InvalidInput { message: "callback_scheme must be 1..=64 bytes" }
+        }
+        check_no_nul(callback_scheme, "callback_scheme")?
+        let res = std.sync.Shared.with_mutex<MemoryState, Result<str, Error>>(state, |mut st: MemoryState| {
+            if take_error(mut st) is .Some(e) { return .Err(e) }
+            if st.auth_callbacks.is_empty() { return .Err(.Cancelled) }
+            let first = st.auth_callbacks[0].clone()
+            let rest: Vec<str> = []
+            for i in 1u64..st.auth_callbacks.len() { rest.push(st.auth_callbacks[i].clone()) }
+            st.auth_callbacks = move rest
+            .Ok(first)
+        })
+        match move res { .Ok(v) => v, .Err(e) => fail e }
+    }
+
+    fn pick_contact() -> Option<ContactSummary> fails { Error } {
+        let res = std.sync.Shared.with_mutex<MemoryState, Result<Option<ContactSummary>, Error>>(state, |mut st: MemoryState| {
+            if take_error(mut st) is .Some(e) { return .Err(e) }
+            if st.contact_replies.is_empty() { return .Ok(.None) }
+            let first = st.contact_replies[0].clone()
+            let rest: Vec<Option<ContactSummary>> = []
+            for i in 1u64..st.contact_replies.len() { rest.push(st.contact_replies[i].clone()) }
+            st.contact_replies = move rest
+            .Ok(first)
+        })
+        match move res { .Ok(v) => v, .Err(e) => fail e }
+    }
+
+    fn info() -> DeviceInfo fails { Error } {
+        let res = std.sync.Shared.with_mutex<MemoryState, Result<DeviceInfo, Error>>(state, |mut st: MemoryState| {
+            if take_error(mut st) is .Some(e) { return .Err(e) }
+            .Ok(st.device.clone())
+        })
+        match move res { .Ok(v) => v, .Err(e) => fail e }
+    }
+}

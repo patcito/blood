@@ -1,0 +1,223 @@
+/// Typed mobile platform capabilities (`namespace ui.mobile.platform`):
+/// Passkeys (WebAuthn + PRF), remote push (APNs/FCM), Universal/App Links,
+/// in-app WebView / auth browser, native contact picker, and device metadata.
+namespace ui.mobile.platform
+
+/// Maximum byte length for URLs, tokens, and RP identifiers.
+pub const MAX_URL_BYTES: u64 = 65536u64
+
+/// Maximum byte length for WebAuthn challenges and PRF salts.
+pub const MAX_CHALLENGE_BYTES: u64 = 1024u64
+
+/// Push notification transport backing `RemotePush`.
+@derive(Copy, Eq, Hash, Show)
+pub enum PushProvider {
+    Apns,
+    Fcm,
+}
+
+/// Failure returned by `ui.mobile.platform` services.
+@derive(Eq, Show)
+pub enum Error {
+    Cancelled,
+    PermissionDenied,
+    Unsupported,
+    InvalidInput { message: str },
+    Failed { message: str },
+}
+
+/// Request parameters for creating a platform passkey (WebAuthn registration + optional PRF).
+@derive(Eq, Show)
+pub struct PasskeyCreateRequest {
+    pub rp_id: str,
+    pub user_name: str,
+    pub user_id: Vec<u8>,
+    pub challenge: Vec<u8>,
+    pub prf_salt: Option<Vec<u8>> = .None,
+}
+
+/// Request parameters for authenticating with a passkey (WebAuthn assertion + optional PRF).
+@derive(Eq, Show)
+pub struct PasskeyGetRequest {
+    pub rp_id: str,
+    pub challenge: Vec<u8>,
+    pub allow_credential_ids: Vec<Vec<u8>> = [],
+    pub prf_salt: Option<Vec<u8>> = .None,
+}
+
+/// Passkey registration response with optional 32-byte PRF evaluation output.
+@derive(Eq, Show)
+pub struct PasskeyAttestation {
+    pub credential_id: Vec<u8>,
+    pub client_data_json: Vec<u8>,
+    pub attestation_object: Vec<u8>,
+    pub prf_output: Option<Vec<u8>> = .None,
+}
+
+/// Passkey assertion response with optional 32-byte PRF evaluation output.
+@derive(Eq, Show)
+pub struct PasskeyAssertion {
+    pub credential_id: Vec<u8>,
+    pub client_data_json: Vec<u8>,
+    pub authenticator_data: Vec<u8>,
+    pub signature: Vec<u8>,
+    pub user_handle: Option<Vec<u8>> = .None,
+    pub prf_output: Option<Vec<u8>> = .None,
+}
+
+/// Registered APNs or FCM device push token.
+@derive(Eq, Show)
+pub struct PushToken {
+    pub provider: PushProvider,
+    pub token: str,
+}
+
+/// Delivered remote push notification payload.
+@derive(Eq, Show)
+pub struct PushMessage {
+    pub identifier: str,
+    pub title: Option<str> = .None,
+    pub body: Option<str> = .None,
+    pub payload_json: str = "{}",
+    pub opened_from_tap: bool = false,
+}
+
+/// Privacy-scoped contact returned by the native OS contact picker.
+@derive(Eq, Show)
+pub struct ContactSummary {
+    pub display_name: str,
+    pub emails: Vec<str> = [],
+    pub phones: Vec<str> = [],
+}
+
+/// Read-only device and locale metadata.
+@derive(Eq, Show)
+pub struct DeviceInfo {
+    pub os_name: str,
+    pub os_version: str,
+    pub model: str,
+    pub locale: str,
+    pub timezone: str,
+}
+
+priv fn check_no_nul(value: str, label: str) fails { Error } {
+    let bs: [u8] = value
+    if std.bytes.find_byte_opt(bs, 0u8) is .Some(_) {
+        fail Error.InvalidInput { message: "$label must not contain NUL bytes" }
+    }
+}
+
+/// Validates an `https://` URL for in-app WebView or auth browser sessions.
+pub fn validate_https_url(url: str) fails { Error } {
+    if url.is_empty() || url.len() > MAX_URL_BYTES {
+        fail Error.InvalidInput { message: "URL must be 1..=65536 bytes" }
+    }
+    check_no_nul(url, "url")?
+    if !url.starts_with("https://") {
+        fail Error.InvalidInput { message: "URL must use https:// scheme" }
+    }
+}
+
+/// Validates a passkey registration request.
+pub fn validate_passkey_create(request: PasskeyCreateRequest) fails { Error } {
+    if request.rp_id.is_empty() || request.rp_id.len() > 256u64 {
+        fail Error.InvalidInput { message: "rp_id must be 1..=256 bytes" }
+    }
+    if request.user_name.is_empty() || request.user_name.len() > 256u64 {
+        fail Error.InvalidInput { message: "user_name must be 1..=256 bytes" }
+    }
+    check_no_nul(request.rp_id, "rp_id")?
+    check_no_nul(request.user_name, "user_name")?
+    if request.user_id.is_empty() || request.user_id.len() > 64u64 {
+        fail Error.InvalidInput { message: "user_id must be 1..=64 bytes" }
+    }
+    if request.challenge.len() < 16u64 || request.challenge.len() > MAX_CHALLENGE_BYTES {
+        fail Error.InvalidInput { message: "challenge must be 16..=1024 bytes" }
+    }
+    if request.prf_salt is .Some(salt) && (salt.is_empty() || salt.len() > MAX_CHALLENGE_BYTES) {
+        fail Error.InvalidInput { message: "prf_salt must be 1..=1024 bytes" }
+    }
+}
+
+/// Validates a passkey authentication request.
+pub fn validate_passkey_get(request: PasskeyGetRequest) fails { Error } {
+    if request.rp_id.is_empty() || request.rp_id.len() > 256u64 {
+        fail Error.InvalidInput { message: "rp_id must be 1..=256 bytes" }
+    }
+    check_no_nul(request.rp_id, "rp_id")?
+    if request.challenge.len() < 16u64 || request.challenge.len() > MAX_CHALLENGE_BYTES {
+        fail Error.InvalidInput { message: "challenge must be 16..=1024 bytes" }
+    }
+    if request.prf_salt is .Some(salt) && (salt.is_empty() || salt.len() > MAX_CHALLENGE_BYTES) {
+        fail Error.InvalidInput { message: "prf_salt must be 1..=1024 bytes" }
+    }
+}
+
+/// Platform passkey (WebAuthn + PRF) capability.
+pub service PasskeyAuth {
+    fn create(request: PasskeyCreateRequest) -> PasskeyAttestation fails { Error }
+    fn authenticate(request: PasskeyGetRequest) -> PasskeyAssertion fails { Error }
+}
+
+/// Remote push notification registration and payload delivery (APNs / FCM).
+pub service RemotePush {
+    fn register_token() -> PushToken fails { Error }
+    fn poll_message() -> Option<PushMessage> fails { Error }
+}
+
+/// Verified Universal Links (iOS) and Android App Links delivery.
+pub service DeepLinks {
+    fn poll_link() -> Option<str> fails { Error }
+}
+
+/// In-app browser (SFSafariViewController / Custom Tabs) and OAuth auth session.
+pub service WebBrowser {
+    fn open_webview(url: str) fails { Error }
+    fn start_auth_session(url: str, callback_scheme: str) -> str fails { Error }
+}
+
+/// Privacy-scoped native contact picker (CNContactPickerViewController / ACTION_PICK).
+pub service Contacts {
+    fn pick_contact() -> Option<ContactSummary> fails { Error }
+}
+
+/// Read-only device hardware, OS, locale, and timezone metadata.
+pub service DeviceMetadata {
+    fn info() -> DeviceInfo fails { Error }
+}
+
+pub fn passkey_create(request: PasskeyCreateRequest) -> PasskeyAttestation needs { PasskeyAuth } fails { Error } {
+    PasskeyAuth.create(request)?
+}
+
+pub fn passkey_authenticate(request: PasskeyGetRequest) -> PasskeyAssertion needs { PasskeyAuth } fails { Error } {
+    PasskeyAuth.authenticate(request)?
+}
+
+pub fn push_register_token() -> PushToken needs { RemotePush } fails { Error } {
+    RemotePush.register_token()?
+}
+
+pub fn push_poll_message() -> Option<PushMessage> needs { RemotePush } fails { Error } {
+    RemotePush.poll_message()?
+}
+
+pub fn poll_deep_link() -> Option<str> needs { DeepLinks } fails { Error } {
+    DeepLinks.poll_link()?
+}
+
+pub fn open_webview(url: str) needs { WebBrowser } fails { Error } {
+    WebBrowser.open_webview(url)?
+}
+
+pub fn start_auth_session(url: str, callback_scheme: str) -> str needs { WebBrowser } fails { Error } {
+    WebBrowser.start_auth_session(url, callback_scheme)?
+}
+
+pub fn pick_contact() -> Option<ContactSummary> needs { Contacts } fails { Error } {
+    Contacts.pick_contact()?
+}
+
+pub fn device_info() -> DeviceInfo needs { DeviceMetadata } fails { Error } {
+    DeviceMetadata.info()?
+}

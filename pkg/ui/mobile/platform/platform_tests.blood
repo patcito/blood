@@ -1,0 +1,105 @@
+/// Unit tests for `ui.mobile.platform` capabilities and `Host.Memory`.
+namespace ui.mobile.platform
+
+test "passkey registration and assertion validate inputs and return PRF output" {
+    provide { Host.Memory } {
+        let short_ch: Vec<u8> = [1u8, 2u8, 3u8]
+        assert (try passkey_create(PasskeyCreateRequest {
+            rp_id: "example.com",
+            user_name: "alice",
+            user_id: [1u8],
+            challenge: short_ch,
+        })) is .Err(.InvalidInput { .. })
+
+        let challenge = std.bytes.of_str("0123456789abcdef0123456789abcdef")
+        let prf_salt = std.bytes.of_str("vault-kdf-salt-v1")
+        let prf_key = std.bytes.of_str("derived-32-byte-prf-key-material")
+
+        MemoryCtrl.push_passkey_attestation(PasskeyAttestation {
+            credential_id: [0xAAu8, 0xBBu8],
+            client_data_json: std.bytes.of_str("{}"),
+            attestation_object: [0x01u8],
+            prf_output: .Some(prf_key.clone()),
+        })
+        let att = passkey_create(PasskeyCreateRequest {
+            rp_id: "example.com",
+            user_name: "alice@example.com",
+            user_id: [0x10u8, 0x20u8],
+            challenge: challenge.clone(),
+            prf_salt: .Some(prf_salt.clone()),
+        })?
+        assert att.credential_id == [0xAAu8, 0xBBu8]
+        assert att.prf_output == .Some(prf_key.clone())
+
+        MemoryCtrl.push_passkey_assertion(PasskeyAssertion {
+            credential_id: [0xAAu8, 0xBBu8],
+            client_data_json: std.bytes.of_str("{}"),
+            authenticator_data: [0x02u8],
+            signature: [0x03u8],
+            user_handle: .Some([0x10u8, 0x20u8]),
+            prf_output: .Some(prf_key.clone()),
+        })
+        let got = passkey_authenticate(PasskeyGetRequest {
+            rp_id: "example.com",
+            challenge,
+            allow_credential_ids: [[0xAAu8, 0xBBu8]],
+            prf_salt: .Some(prf_salt),
+        })?
+        assert got.prf_output == .Some(prf_key)
+        assert (try passkey_authenticate(PasskeyGetRequest {
+            rp_id: "example.com",
+            challenge: std.bytes.of_str("0123456789abcdef"),
+        })) is .Err(.Cancelled)
+    }
+}
+
+test "remote push, deep links, webview/auth session, contacts, and device info work deterministically" {
+    provide { Host.Memory } {
+        let tok = push_register_token()?
+        assert tok.provider == .Apns && tok.token == "mock-apns-token"
+        MemoryCtrl.set_push_token(PushToken { provider: .Fcm, token: "fcm-123" })
+        assert push_register_token()?.provider == .Fcm
+
+        MemoryCtrl.push_remote_message(PushMessage {
+            identifier: "p1",
+            title: .Some("Deposit confirmed"),
+            body: .Some("100 USDC received"),
+            payload_json: "{\"tx\":\"0x1\"}",
+            opened_from_tap: true,
+        })
+        let msg = push_poll_message()?
+        assert msg is .Some(m) && m.identifier == "p1" && m.opened_from_tap
+        assert push_poll_message()? is .None
+
+        MemoryCtrl.push_deep_link("https://app.example.com/pay/42")
+        assert poll_deep_link()? == .Some("https://app.example.com/pay/42")
+        assert poll_deep_link()? is .None
+
+        assert (try open_webview("http://insecure.example")) is .Err(.InvalidInput { .. })
+        open_webview("https://example.com/checkout")?
+        assert MemoryCtrl.opened_webviews() == ["https://example.com/checkout"]
+
+        MemoryCtrl.push_auth_callback("myapp://oauth?code=xyz")
+        assert start_auth_session("https://auth.example.com/login", "myapp")? == "myapp://oauth?code=xyz"
+
+        MemoryCtrl.push_contact(.Some(ContactSummary {
+            display_name: "Ada Lovelace",
+            emails: ["ada@example.com"],
+            phones: ["+15550100"],
+        }))
+        let contact = pick_contact()?
+        assert contact is .Some(c) && c.display_name == "Ada Lovelace"
+        assert pick_contact()? is .None
+
+        let meta = device_info()?
+        assert meta.os_name == "iOS" && meta.timezone == "UTC"
+        MemoryCtrl.set_device_info(DeviceInfo {
+            os_name: "Android",
+            os_version: "15",
+            model: "Pixel 9",
+            locale: "en_US",
+            timezone: "America/New_York",
+        })
+        assert device_info()?.os_name == "Android"
+    }
+}

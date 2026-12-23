@@ -1,0 +1,351 @@
+/// Deterministic in-memory test double (`Host.Memory` / `MemoryCtrl`) for all five
+/// `ui.mobile.device` capabilities (`SecureStore`, `BiometricAuth`, `Notifier`, `Clipboard`, `Haptics`).
+namespace ui.mobile.device
+
+/// Recorded haptic event for assertions in headless tests.
+@derive(Copy, Eq, Show)
+pub enum HapticEvent {
+    Impact { style: ImpactStyle },
+    Notify { kind: HapticKind },
+    Selection,
+}
+
+priv struct SecretEntry {
+    priv service_name: str,
+    priv account: str,
+    priv protection: Protection,
+    priv secret: Vec<u8>,
+}
+
+priv struct MemoryState {
+    priv secrets: Vec<SecretEntry>,
+    priv biometry_available: bool,
+    priv biometry_approves: bool,
+    priv auth_reasons: Vec<str>,
+    priv notify_granted: bool,
+    priv notifications: Vec<Notification>,
+    priv cancelled_notifications: Vec<str>,
+    priv clipboard_text: Option<str>,
+    priv haptic_events: Vec<HapticEvent>,
+    priv next_error: Option<Error>,
+}
+
+priv fn empty_memory_state() -> MemoryState {
+    MemoryState {
+        secrets: [],
+        biometry_available: true,
+        biometry_approves: true,
+        auth_reasons: [],
+        notify_granted: true,
+        notifications: [],
+        cancelled_notifications: [],
+        clipboard_text: .None,
+        haptic_events: [],
+        next_error: .None,
+    }
+}
+
+priv fn zeroize_bytes(mut data: Vec<u8>) {
+    for b in mut data { b = 0u8 }
+    std.Vec.zeroize(mut data)
+}
+
+priv fn find_secret_idx(entries: Vec<SecretEntry>, service_name: str, account: str) -> Option<u64> {
+    for i in 0u64..entries.len() {
+        if entries[i].service_name == service_name && entries[i].account == account {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn take_error(mut st: MemoryState) -> Option<Error> {
+    let e = st.next_error.clone()
+    st.next_error = .None
+    e
+}
+
+/// Control and inspection service paired with `Host.Memory`.
+pub service MemoryCtrl {
+    fn set_biometry(available: bool, approves: bool)
+    fn set_notify_granted(granted: bool)
+    fn set_next_error(err: Option<Error>)
+    fn secret_count() -> u64
+    fn auth_reasons() -> Vec<str>
+    fn notifications() -> Vec<Notification>
+    fn cancelled_notifications() -> Vec<str>
+    fn haptic_events() -> Vec<HapticEvent>
+    fn reset()
+}
+
+/// Namespace anchor for `Host.Memory`.
+@derive(Copy)
+pub struct Host {}
+
+/// Pure, deterministic layer providing all five mobile device services for `blood test`.
+pub layer Host.Memory: SecureStore, BiometricAuth, Notifier, Clipboard, Haptics, MemoryCtrl {
+    let state: std.sync.Shared<std.sync.Mutex<MemoryState>> =
+        std.sync.Shared.new_mutex<MemoryState>(empty_memory_state())
+
+    fn set_biometry(available: bool, approves: bool) {
+        std.sync.Shared.with_mutex<MemoryState, ()>(state, |mut st: MemoryState| {
+            st.biometry_available = available
+            st.biometry_approves = approves
+        })
+    }
+
+    fn set_notify_granted(granted: bool) {
+        std.sync.Shared.with_mutex<MemoryState, ()>(state, |mut st: MemoryState| {
+            st.notify_granted = granted
+        })
+    }
+
+    fn set_next_error(err: Option<Error>) {
+        std.sync.Shared.with_mutex<MemoryState, ()>(state, |mut st: MemoryState| {
+            st.next_error = err.clone()
+        })
+    }
+
+    fn secret_count() -> u64 {
+        std.sync.Shared.with_mutex<MemoryState, u64>(state, |mut st: MemoryState| {
+            st.secrets.len()
+        })
+    }
+
+    fn auth_reasons() -> Vec<str> {
+        std.sync.Shared.with_mutex<MemoryState, Vec<str>>(state, |mut st: MemoryState| {
+            st.auth_reasons.clone()
+        })
+    }
+
+    fn notifications() -> Vec<Notification> {
+        std.sync.Shared.with_mutex<MemoryState, Vec<Notification>>(state, |mut st: MemoryState| {
+            st.notifications.clone()
+        })
+    }
+
+    fn cancelled_notifications() -> Vec<str> {
+        std.sync.Shared.with_mutex<MemoryState, Vec<str>>(state, |mut st: MemoryState| {
+            st.cancelled_notifications.clone()
+        })
+    }
+
+    fn haptic_events() -> Vec<HapticEvent> {
+        std.sync.Shared.with_mutex<MemoryState, Vec<HapticEvent>>(state, |mut st: MemoryState| {
+            st.haptic_events.clone()
+        })
+    }
+
+    fn reset() {
+        std.sync.Shared.with_mutex<MemoryState, ()>(state, |mut st: MemoryState| {
+            for entry in mut st.secrets {
+                zeroize_bytes(mut entry.secret)
+            }
+            st = empty_memory_state()
+        })
+    }
+
+    fn get(service_name: str, account: str) -> Vec<u8> fails { Error } {
+        validate_key(service_name, account)?
+        let res = std.sync.Shared.with_mutex<MemoryState, Result<Vec<u8>, Error>>(state, |mut st: MemoryState| {
+            if take_error(mut st) is .Some(e) { return .Err(e) }
+            let .Some(idx) = find_secret_idx(st.secrets, service_name, account) else {
+                return .Err(.NotFound)
+            }
+            if st.secrets[idx].protection is .BiometryCurrentSet {
+                if !st.biometry_available { return .Err(.BiometryUnavailable) }
+                if !st.biometry_approves { return .Err(.Cancelled) }
+            }
+            .Ok(st.secrets[idx].secret.clone())
+        })
+        match move res {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn set(service_name: str, account: str, secret: [u8], protection: Protection) fails { Error } {
+        validate_key(service_name, account)?
+        validate_secret(secret)?
+        let res = std.sync.Shared.with_mutex<MemoryState, Result<(), Error>>(state, |mut st: MemoryState| {
+            if take_error(mut st) is .Some(e) { return .Err(e) }
+            let copy: Vec<u8> = Vec.with_capacity(secret.len())
+            for b in secret { copy.push(b) }
+            if find_secret_idx(st.secrets, service_name, account) is .Some(idx) {
+                zeroize_bytes(mut st.secrets[idx].secret)
+                st.secrets[idx].secret = move copy
+                st.secrets[idx].protection = protection
+            } else {
+                st.secrets.push(SecretEntry {
+                    service_name: service_name.clone(),
+                    account: account.clone(),
+                    protection,
+                    secret: move copy,
+                })
+            }
+            .Ok(())
+        })
+        match move res {
+            .Ok(_) => (),
+            .Err(e) => fail e,
+        }
+    }
+
+    fn delete(service_name: str, account: str) fails { Error } {
+        validate_key(service_name, account)?
+        let res = std.sync.Shared.with_mutex<MemoryState, Result<(), Error>>(state, |mut st: MemoryState| {
+            if take_error(mut st) is .Some(e) { return .Err(e) }
+            let .Some(idx) = find_secret_idx(st.secrets, service_name, account) else {
+                return .Err(.NotFound)
+            }
+            zeroize_bytes(mut st.secrets[idx].secret)
+            let kept: Vec<SecretEntry> = []
+            for i in 0u64..st.secrets.len() {
+                if i != idx {
+                    kept.push(SecretEntry {
+                        service_name: st.secrets[i].service_name.clone(),
+                        account: st.secrets[i].account.clone(),
+                        protection: st.secrets[i].protection,
+                        secret: st.secrets[i].secret.clone(),
+                    })
+                }
+            }
+            st.secrets = move kept
+            .Ok(())
+        })
+        match move res {
+            .Ok(_) => (),
+            .Err(e) => fail e,
+        }
+    }
+
+    fn can_evaluate() -> bool fails { Error } {
+        let res = std.sync.Shared.with_mutex<MemoryState, Result<bool, Error>>(state, |mut st: MemoryState| {
+            if take_error(mut st) is .Some(e) { return .Err(e) }
+            .Ok(st.biometry_available)
+        })
+        match move res {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn authenticate(reason: str) fails { Error } {
+        if reason.is_empty() || reason.len() > MAX_KEY_BYTES {
+            fail Error.InvalidInput { message: "biometric reason must be 1..=256 bytes" }
+        }
+        check_no_nul(reason, "reason")?
+        let res = std.sync.Shared.with_mutex<MemoryState, Result<(), Error>>(state, |mut st: MemoryState| {
+            if take_error(mut st) is .Some(e) { return .Err(e) }
+            if !st.biometry_available { return .Err(.BiometryUnavailable) }
+            st.auth_reasons.push(reason.clone())
+            if !st.biometry_approves { return .Err(.Cancelled) }
+            .Ok(())
+        })
+        match move res {
+            .Ok(_) => (),
+            .Err(e) => fail e,
+        }
+    }
+
+    fn request_permission() -> bool fails { Error } {
+        let res = std.sync.Shared.with_mutex<MemoryState, Result<bool, Error>>(state, |mut st: MemoryState| {
+            if take_error(mut st) is .Some(e) { return .Err(e) }
+            .Ok(st.notify_granted)
+        })
+        match move res {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn schedule(notification: Notification) fails { Error } {
+        validate_notification(notification)?
+        let res = std.sync.Shared.with_mutex<MemoryState, Result<(), Error>>(state, |mut st: MemoryState| {
+            if take_error(mut st) is .Some(e) { return .Err(e) }
+            if !st.notify_granted { return .Err(.PermissionDenied) }
+            st.notifications.push(notification.clone())
+            .Ok(())
+        })
+        match move res {
+            .Ok(_) => (),
+            .Err(e) => fail e,
+        }
+    }
+
+    fn cancel(identifier: str) fails { Error } {
+        if identifier.is_empty() || identifier.len() > MAX_KEY_BYTES {
+            fail Error.InvalidInput { message: "notification identifier must be 1..=256 bytes" }
+        }
+        check_no_nul(identifier, "identifier")?
+        let res = std.sync.Shared.with_mutex<MemoryState, Result<(), Error>>(state, |mut st: MemoryState| {
+            if take_error(mut st) is .Some(e) { return .Err(e) }
+            st.cancelled_notifications.push(identifier.clone())
+            .Ok(())
+        })
+        match move res {
+            .Ok(_) => (),
+            .Err(e) => fail e,
+        }
+    }
+
+    fn read_text() -> Option<str> fails { Error } {
+        let res = std.sync.Shared.with_mutex<MemoryState, Result<Option<str>, Error>>(state, |mut st: MemoryState| {
+            if take_error(mut st) is .Some(e) { return .Err(e) }
+            .Ok(st.clipboard_text.clone())
+        })
+        match move res {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn write_text(text: str) fails { Error } {
+        validate_clipboard_text(text)?
+        let res = std.sync.Shared.with_mutex<MemoryState, Result<(), Error>>(state, |mut st: MemoryState| {
+            if take_error(mut st) is .Some(e) { return .Err(e) }
+            st.clipboard_text = .Some(text.clone())
+            .Ok(())
+        })
+        match move res {
+            .Ok(_) => (),
+            .Err(e) => fail e,
+        }
+    }
+
+    fn impact(style: ImpactStyle) fails { Error } {
+        let res = std.sync.Shared.with_mutex<MemoryState, Result<(), Error>>(state, |mut st: MemoryState| {
+            if take_error(mut st) is .Some(e) { return .Err(e) }
+            st.haptic_events.push(.Impact { style })
+            .Ok(())
+        })
+        match move res {
+            .Ok(_) => (),
+            .Err(e) => fail e,
+        }
+    }
+
+    fn notify(kind: HapticKind) fails { Error } {
+        let res = std.sync.Shared.with_mutex<MemoryState, Result<(), Error>>(state, |mut st: MemoryState| {
+            if take_error(mut st) is .Some(e) { return .Err(e) }
+            st.haptic_events.push(.Notify { kind })
+            .Ok(())
+        })
+        match move res {
+            .Ok(_) => (),
+            .Err(e) => fail e,
+        }
+    }
+
+    fn selection() fails { Error } {
+        let res = std.sync.Shared.with_mutex<MemoryState, Result<(), Error>>(state, |mut st: MemoryState| {
+            if take_error(mut st) is .Some(e) { return .Err(e) }
+            st.haptic_events.push(.Selection)
+            .Ok(())
+        })
+        match move res {
+            .Ok(_) => (),
+            .Err(e) => fail e,
+        }
+    }
+}
